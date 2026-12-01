@@ -107,7 +107,7 @@ function display(value, decimals = 0) {
 
 function applicationError(error, functionName = null, sourceOverride = null) {
   if (error?.category === 'APPLICATION_RUNTIME_ERROR' || error?.category === 'APPLICATION_TRANSITION_FAILURE') return error;
-  const contract = functionName ? __contracts[functionName] : null;
+  const contract = functionName && Object.hasOwn(__contracts, functionName) ? __contracts[functionName] : null;
   const source = sourceOverride ?? contract?.source ?? __page.source;
   const message = error instanceof Error ? error.message : String(error);
   const location = functionName ? `${source}:${functionName}` : source;
@@ -233,7 +233,7 @@ function choicePlace(contract, value, index) {
 
 function callContract(name, args) {
   try {
-    const contract = __contracts[name];
+    const contract = Object.hasOwn(__contracts, name) ? __contracts[name] : null;
     if (!contract) throw new Error(`Missing verified contract: ${name}`);
     if (!Array.isArray(args) || args.length !== contract.params.length)
       throw new TypeError(`${name}: expected ${contract.params.length} arguments`);

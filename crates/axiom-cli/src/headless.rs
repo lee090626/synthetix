@@ -10,10 +10,18 @@
 //! run starts from the declared values.
 
 use std::{
+    collections::hash_map::DefaultHasher,
     fs,
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::Command,
+    time::UNIX_EPOCH,
 };
+
+/// Written into `.synthetix/run` after a build: the key of the sources, the
+/// compiler and the settings that built it. A run with the same key reuses the
+/// bundle instead of verifying every rule again.
+const BUILD_KEY: &str = "build.key";
 
 /// The driver: a DOM stub, the generated page, then one click.
 const DRIVER: &str = r#"
@@ -118,6 +126,53 @@ const report = (synthetix, transition) => {
 })().catch((error) => { console.error(error); process.exit(1); });
 "#;
 
+/// Builds `config` into `output`, unless `output` already holds a build with
+/// the same key.
+fn ensure_built(config: &Path, output: &Path) -> Result<(), String> {
+    let key = build_key(config)?;
+    let marker = output.join(BUILD_KEY);
+    if fs::read_to_string(&marker).is_ok_and(|saved| saved == key)
+        && output.join("app.js").is_file()
+        && output.join("app.wasm").is_file()
+    {
+        return Ok(());
+    }
+    // Removed first: a failed build must not leave a key that matches its old files.
+    let _ = fs::remove_file(&marker);
+    crate::web::build_with_options(config, output, None, false)?;
+    fs::write(&marker, key).map_err(|error| format!("cannot write {}: {error}", marker.display()))
+}
+
+/// A hash of the compiler binary, the semantics version, the config file and
+/// every module's source. Only a change to one of these can change the build.
+fn build_key(config: &Path) -> Result<String, String> {
+    let project = axiom_project::load(config)?;
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let meta =
+        fs::metadata(&exe).map_err(|error| format!("cannot read {}: {error}", exe.display()))?;
+    let mut hasher = DefaultHasher::new();
+    // A rebuilt compiler may verify differently, so its binary is part of the key.
+    meta.len().hash(&mut hasher);
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .hash(&mut hasher);
+    axiom_parser::VERIFIED_SEMANTICS_VERSION.hash(&mut hasher);
+    // The parser also reads this variable, so a build made with it must not be
+    // reused without it.
+    std::env::var("AXIOM_LEGACY_SYNTAX").ok().hash(&mut hasher);
+    let mut sources: Vec<_> = project.source_contents.iter().collect();
+    sources.sort_by(|a, b| a.0.cmp(b.0));
+    for (path, text) in sources {
+        path.hash(&mut hasher);
+        text.hash(&mut hasher);
+    }
+    fs::read(config)
+        .map_err(|error| format!("cannot read {}: {error}", config.display()))?
+        .hash(&mut hasher);
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
 /// Runs `args[0]` (a project folder) with the page options that follow.
 pub fn run(args: &[String]) -> Result<(), String> {
     let project = PathBuf::from(&args[0]);
@@ -161,7 +216,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err(format!("no synthetix.toml in {}", project.display()));
     }
     let output = project.join(".synthetix").join("run");
-    crate::web::build_with_options(&config, &output, None, false)?;
+    ensure_built(&config, &output)?;
 
     let mut node = Command::new("node");
     node.arg("-e")

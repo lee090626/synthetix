@@ -89,17 +89,11 @@ fn rust_matches_by_hand() {
     fs::write(dir.join("main.rs"), main).unwrap();
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let out = Command::new(rustc)
-        // Code for lists of any length already compares `n >= 0` and leaves a
-        // loop index unused (`examples/any-length` too); only those are allowed.
         .args([
             "--edition",
             "2024",
             "-D",
             "warnings",
-            "-A",
-            "unused_comparisons",
-            "-A",
-            "unused_variables",
             "main.rs",
             "-o",
             "main",

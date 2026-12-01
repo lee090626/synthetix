@@ -174,3 +174,25 @@ fn page_run_rejects_unknown_buttons_states_and_options() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn page_run_reuses_the_build_until_a_source_changes() {
+    let dir = project("reuse", COUNTER_PAGE, None);
+    let app = dir.join(".synthetix").join("run").join("app.js");
+    let (ok, _, stderr) = run(&dir, &["--action", "Add"]);
+    assert!(ok, "{stderr}");
+    // Text a build never writes: a run that builds again replaces the file.
+    let built = fs::read_to_string(&app).unwrap();
+    fs::write(&app, format!("{built}// reused\n")).unwrap();
+
+    let (ok, stdout, stderr) = run(&dir, &["--action", "Add"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.ends_with("state: {\"count\":0}\n"), "{stdout}");
+    assert!(fs::read_to_string(&app).unwrap().ends_with("// reused\n"));
+
+    fs::write(dir.join("main.ax"), COUNTER_PAGE.replace("n * 2", "n * 3")).unwrap();
+    let (ok, _, stderr) = run(&dir, &["--action", "Add"]);
+    assert!(ok, "{stderr}");
+    assert!(!fs::read_to_string(&app).unwrap().ends_with("// reused\n"));
+    fs::remove_dir_all(dir).unwrap();
+}

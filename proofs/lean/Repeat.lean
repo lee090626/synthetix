@@ -42,3 +42,41 @@ theorem rec_inv {α : Type} (P : Nat → α → Prop) (step : Nat → α → α)
     have := rec_inv P step hs n (k + 1) (step k v) (hs k v h)
     rw [show k + (n + 1) = k + 1 + n by omega]
     exact this
+
+/-! ## Bounded structural recursion (`fn`, v6.3)
+
+The verifier unrolls a self-recursive `fn` `d` times: each call past the bound
+is undefined (`none`). `f` is the function the source means, `U d n` the
+unrolled one: `d` is the number of recursive edges. -/
+
+def recF {α : Type} (base : α) (step : α → α) : Nat → α
+  | 0 => base
+  | n + 1 => step (recF base step n)
+
+def unrolled {α : Type} (base : α) (step : α → α) : Nat → Nat → Option α
+  | _, 0 => some base
+  | 0, _ + 1 => none
+  | d + 1, n + 1 => (unrolled base step d n).map step
+
+/-- The unrolled function agrees with the source exactly when the input needs no
+more than `d` edges, and is undefined beyond that. -/
+theorem unrolled_iff {α : Type} (base : α) (step : α → α) :
+    ∀ (n d : Nat), (n ≤ d → unrolled base step d n = some (recF base step n)) ∧
+      (d < n → unrolled base step d n = none)
+  | 0, d => by
+    constructor
+    · intro _; simp [unrolled, recF]
+    · intro h; omega
+  | n + 1, 0 => by
+    constructor
+    · intro h; omega
+    · intro _; simp [unrolled]
+  | n + 1, d + 1 => by
+    have ih := unrolled_iff base step n d
+    constructor
+    · intro h
+      have := ih.1 (by omega)
+      simp only [unrolled, recF, this, Option.map_some]
+    · intro h
+      have := ih.2 (by omega)
+      simp only [unrolled, this, Option.map_none]

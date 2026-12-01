@@ -328,7 +328,8 @@ fn list_names(params: &[(String, bool)]) -> Vec<&str> {
 /// A list rule that another list rule of this file may call: its inputs, and
 /// the one fold (`sum`, `min` or `max`) its core takes, written in terms of
 /// its list.
-struct Callee {
+#[derive(Clone)]
+pub(crate) struct Callee {
     params: Vec<(String, bool)>,
     list: String,
     fold: Fold,
@@ -388,6 +389,30 @@ fn callees_of(
         );
     }
     Ok(found)
+}
+
+/// The list rules of `source` another file may call (see [`callees_of`]).
+pub(crate) fn callees(source: &str) -> Result<BTreeMap<String, Callee>, String> {
+    let lines: Vec<String> = source.lines().map(String::from).collect();
+    let blocks = top_blocks(&lines)?;
+    callees_of(&lines, &blocks)
+}
+
+/// `source` with each call of an imported list rule (`callees`, by the name
+/// used here) rewritten as a call of its core, as in one file.
+pub(crate) fn rewrite_imported(
+    source: &str,
+    callees: &BTreeMap<String, Callee>,
+) -> Result<String, String> {
+    let mut lines: Vec<String> = source.lines().map(String::from).collect();
+    let blocks = top_blocks(&lines)?;
+    for (start, end, head) in &blocks {
+        let lists = list_names(&head.params);
+        for line in &mut lines[start + 1..*end] {
+            *line = rewrite_calls(line, &lists, &head.name, callees)?;
+        }
+    }
+    Ok(lines.join("\n"))
 }
 
 /// Rewrites each call `R(args)` to `R__core(scalars, count(list), sum(...))`,
