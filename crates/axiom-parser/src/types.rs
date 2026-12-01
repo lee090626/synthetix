@@ -478,6 +478,9 @@ fn imported<B: Clone + PartialEq + Eq + Hash>(
     let mut added: Vec<String> = Vec::new();
     let mut added_types: Vec<String> = Vec::new();
     let mut known: Vec<AnswerRange> = Vec::new();
+    // Imported list rules, by the name this file uses (see `lists::rewrite_imported`).
+    let mut imported_callees: std::collections::BTreeMap<String, crate::lists::Callee> =
+        std::collections::BTreeMap::new();
     for line in &mut lines {
         let text = strip_comment(line).to_string();
         let Some(rest) = text.strip_prefix("from ") else {
@@ -504,8 +507,13 @@ fn imported<B: Clone + PartialEq + Eq + Hash>(
                 (other, ranges)
             }
         };
+        let other_callees =
+            crate::lists::callees(&other).map_err(|error| format!("{}: {error}", file.trim()))?;
         let items = import_items(names);
         for (name, local) in &items {
+            if let Some(callee) = other_callees.get(name) {
+                imported_callees.insert(local.clone(), callee.clone());
+            }
             // A rule answering a record is one rule per field (`quote__goods`).
             for (rule, low, high) in ranges.iter().filter(|(rule, _, _)| {
                 rule == name
@@ -640,13 +648,17 @@ fn imported<B: Clone + PartialEq + Eq + Hash>(
         };
     }
     chain.pop();
-    if added.is_empty() {
+    if added.is_empty() && imported_callees.is_empty() {
         return Ok((source.to_string(), known));
     }
-    Ok((
-        format!("{}\n\n{}\n", lines.join("\n"), added.join("\n\n")),
-        known,
-    ))
+    let mut body = lines.join("\n");
+    if !imported_callees.is_empty() {
+        body = crate::lists::rewrite_imported(&body, &imported_callees)?;
+    }
+    if added.is_empty() {
+        return Ok((body, known));
+    }
+    Ok((format!("{body}\n\n{}\n", added.join("\n\n")), known))
 }
 
 /// The names a `from` line brings in, each with the name it has here:

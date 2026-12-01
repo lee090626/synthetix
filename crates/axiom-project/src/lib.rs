@@ -919,6 +919,11 @@ fn link_project_retained(
                     }
                     let fields = record_answer_fields(&modules, &target, name);
                     if fields.is_empty() {
+                        // A list rule is imported as its core, which the importing
+                        // file calls (see `lists::rewrite_imported`).
+                        if definitions.contains_key(&(target.clone(), format!("{name}__core"))) {
+                            return vec![(format!("{local}__core"), format!("{name}__core"))];
+                        }
                         return vec![(local, name.clone())];
                     }
                     fields

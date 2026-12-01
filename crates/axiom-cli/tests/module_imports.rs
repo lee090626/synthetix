@@ -182,3 +182,40 @@ fn an_import_can_take_another_name_for_rules_types_and_record_fields() {
     assert!(text.contains("verified: pay"), "{text}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_list_rule_is_imported_and_called_as_in_one_file() {
+    // `cart` answers one `sum` over its list; `total` is that rule under another name.
+    let cart = "cart(prices[n])\n  need n <= 1000\n  need prices <= 100000\n  always -> sum(prices)\n  promise answer <= 100000000\n";
+    let doubled = "from lib/cart: cart as total\n\ndoubled(prices[n])\n  need n <= 1000\n  need prices <= 100000\n  always -> total(prices) * 2\n  promise answer <= 200000000\n";
+    let dir = project(
+        "list-import",
+        &[
+            ("synthetix.toml", CONFIG),
+            ("lib/cart.ax", cart),
+            ("rules.ax", doubled),
+        ],
+    );
+    let (ok, text) = check(&dir);
+    assert!(ok, "{text}");
+    assert!(text.contains("verified: doubled__core"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+
+    // A list rule whose answer is not one fold cannot be called, as in one file.
+    let listed = "discount(prices[n])\n  need n <= 1000\n  need prices <= 100000\n  always -> prices - 1\n  promise answer <= 100000\n";
+    let dir = project(
+        "list-import-answer",
+        &[
+            ("synthetix.toml", CONFIG),
+            ("lib/cart.ax", listed),
+            (
+                "rules.ax",
+                "from lib/cart: discount\n\ntwice(prices[n])\n  need n <= 1000\n  need prices <= 100000\n  always -> discount(prices)\n  promise answer <= 100000\n",
+            ),
+        ],
+    );
+    let (ok, text) = check(&dir);
+    assert!(!ok, "{text}");
+    assert!(text.contains("unknown contract call `discount`"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
