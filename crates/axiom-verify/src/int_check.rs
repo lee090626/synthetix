@@ -119,6 +119,19 @@ impl Lowering {
                 };
                 return Some(Lowered::Int(var));
             }
+            // `ite` takes a Bool condition, so it is lowered before the operands
+            // are read as integers. Its exactness conditions come from the
+            // branches, which is conservative: no implication is weakened.
+            if kind == DeclKind::Ite {
+                let condition = self.boolean(&expr.nth_child(0)?)?;
+                let (Lowered::Int(then), Lowered::Int(other)) = (
+                    self.lower(&expr.nth_child(1)?)?,
+                    self.lower(&expr.nth_child(2)?)?,
+                ) else {
+                    return None;
+                };
+                return Some(Lowered::Int(condition.ite(&then, &other)));
+            }
             let max = Int::sub(&[pow2(width), Int::from_u64(1)]);
             let args = self.ints(expr)?;
             let value = match kind {
@@ -135,16 +148,6 @@ impl Lowering {
                 DeclKind::Burem | DeclKind::BuremI if args.len() == 2 => {
                     self.exact.push(args[1].gt(Int::from_u64(0)));
                     return Some(Lowered::Int(args[0].modulo(&args[1])));
-                }
-                DeclKind::Ite => {
-                    let condition = self.boolean(&expr.nth_child(0)?)?;
-                    let (Lowered::Int(then), Lowered::Int(other)) = (
-                        self.lower(&expr.nth_child(1)?)?,
-                        self.lower(&expr.nth_child(2)?)?,
-                    ) else {
-                        return None;
-                    };
-                    return Some(Lowered::Int(condition.ite(&then, &other)));
                 }
                 _ => return None,
             };
@@ -290,5 +293,186 @@ mod tests {
         solver.assert(x.bvslt(BV::from_u64(0, 32)));
         solver.assert(x.bvsgt(BV::from_u64(0, 32)));
         assert!(!proves_unsat(&solver));
+    }
+
+    #[test]
+    fn proves_facts_through_ite() {
+        // Both branches stay in range, so `if x > 500 then x - 1 else x` is never above x.
+        let x = bv("x");
+        let solver = Solver::new();
+        solver.assert(x.bvuge(BV::from_u64(1, 32)));
+        solver.assert(x.bvule(BV::from_u64(1000, 32)));
+        let picked = x
+            .bvugt(BV::from_u64(500, 32))
+            .ite(&x.bvsub(BV::from_u64(1, 32)), &x);
+        solver.assert(picked.bvugt(&x));
+        assert!(proves_unsat(&solver));
+    }
+
+    #[test]
+    fn never_hides_a_wrap_in_the_taken_branch() {
+        // x = 15 takes `x - 20`, which wraps to a large value.
+        let x = bv("x");
+        let solver = Solver::new();
+        let picked = x
+            .bvugt(BV::from_u64(10, 32))
+            .ite(&x.bvsub(BV::from_u64(20, 32)), &x);
+        solver.assert(picked.bvugt(&x));
+        assert!(!proves_unsat(&solver));
+        assert_eq!(solver.check(), SatResult::Sat);
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn random_term(state: &mut u64, vars: &[BV], depth: u32) -> BV {
+        const CONSTANTS: [u64; 8] = [0, 1, 2, 3, 7, 100, 0x8000_0000, 0xFFFF_FFFF];
+        if depth == 0 || xorshift(state) % 10 < 3 {
+            return if xorshift(state).is_multiple_of(2) {
+                vars[(xorshift(state) % 2) as usize].clone()
+            } else {
+                let value = CONSTANTS[(xorshift(state) % 8) as usize];
+                BV::from_u64(value, 32)
+            };
+        }
+        let left = random_term(state, vars, depth - 1);
+        let right = random_term(state, vars, depth - 1);
+        match xorshift(state) % 9 {
+            0 => left.bvadd(&right),
+            1 => left.bvsub(&right),
+            2 => left.bvmul(&right),
+            3 => left.bvudiv(&right),
+            4 => left.bvurem(&right),
+            5 => random_formula(state, vars, depth - 1).ite(&left, &right),
+            6 => left.bvand(&right),
+            7 => left.bvor(&right),
+            _ => left.bvxor(&right),
+        }
+    }
+
+    fn random_formula(state: &mut u64, vars: &[BV], depth: u32) -> Bool {
+        let left = random_term(state, vars, depth);
+        let right = random_term(state, vars, depth);
+        match xorshift(state) % 7 {
+            0 => left.bvult(&right),
+            1 => left.bvule(&right),
+            2 => left.bvugt(&right),
+            3 => left.bvuge(&right),
+            4 => left.eq(&right),
+            5 => left.bvslt(&right),
+            _ => left.bvsge(&right),
+        }
+    }
+
+    #[test]
+    fn never_overclaims_unsat_on_random_queries() {
+        // Audit probe: every UNSAT claim made by the integer path must be a
+        // real bit-vector UNSAT, checked here by the bit-vector solver itself.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let (x, y) = (bv("x"), bv("y"));
+        let vars = [x.clone(), y.clone()];
+        let (mut claimed, mut satisfiable) = (0usize, 0usize);
+        for case in 0..600 {
+            let solver = Solver::new();
+            if xorshift(&mut state).is_multiple_of(2) {
+                let limit = xorshift(&mut state) % 5000;
+                solver.assert(x.bvule(BV::from_u64(limit, 32)));
+            }
+            for _ in 0..(1 + xorshift(&mut state) % 3) {
+                solver.assert(random_formula(&mut state, &vars, 3));
+            }
+            let direct = solver.check();
+            if direct == SatResult::Sat {
+                satisfiable += 1;
+            }
+            if proves_unsat(&solver) {
+                claimed += 1;
+                assert_eq!(
+                    direct,
+                    SatResult::Unsat,
+                    "case {case}: integer path claimed UNSAT for a satisfiable query: {:?}",
+                    solver.get_assertions()
+                );
+            }
+        }
+        eprintln!("int path claimed UNSAT {claimed} times; bit-vector SAT {satisfiable}/600");
+    }
+
+    #[test]
+    fn never_overclaims_unsat_across_the_wrap() {
+        // Each query: (bounds and facts, expected bit-vector answer).
+        let (x, y) = (bv("x"), bv("y"));
+        let c = |v: u64| BV::from_u64(v, 32);
+        let cases: Vec<(Vec<Bool>, SatResult)> = vec![
+            // exact products: integer answer equals bit-vector answer
+            (
+                vec![
+                    x.bvule(c(1000)),
+                    y.bvule(c(1000)),
+                    x.bvmul(&y).bvugt(c(1_000_000)),
+                ],
+                SatResult::Unsat,
+            ),
+            (
+                vec![x.bvule(c(100)), x.bvmul(&x).bvmul(&x).bvugt(c(1_000_000))],
+                SatResult::Unsat,
+            ),
+            (
+                vec![x.bvule(c(65535)), x.bvmul(&x).bvugt(c(4_294_967_295))],
+                SatResult::Unsat,
+            ),
+            // one past the largest exact square: wraps to 0, so SAT
+            (
+                vec![x.bvule(c(65536)), x.bvuge(c(2)), x.bvmul(&x).bvult(&x)],
+                SatResult::Sat,
+            ),
+            // division and remainder by a positive divisor
+            (
+                vec![x.bvule(c(100)), y.bvuge(c(1)), x.bvudiv(&y).bvugt(&x)],
+                SatResult::Unsat,
+            ),
+            (
+                vec![x.bvule(c(100)), y.bvuge(c(1)), x.bvurem(&y).bvugt(&x)],
+                SatResult::Unsat,
+            ),
+            // division by 0 is all ones, so this is SAT
+            (
+                vec![x.bvule(c(100)), y.eq(c(0)), x.bvudiv(&y).bvugt(&x)],
+                SatResult::Sat,
+            ),
+            // subtraction that may wrap
+            (
+                vec![x.bvule(c(10)), y.bvule(c(10)), x.bvsub(&y).bvugt(&x)],
+                SatResult::Sat,
+            ),
+            (
+                vec![
+                    x.bvule(c(10)),
+                    y.bvule(c(10)),
+                    y.bvule(&x),
+                    x.bvsub(&y).bvugt(&x),
+                ],
+                SatResult::Unsat,
+            ),
+        ];
+        for (index, (facts, expected)) in cases.iter().enumerate() {
+            let solver = Solver::new();
+            for fact in facts {
+                solver.assert(fact);
+            }
+            let direct = solver.check();
+            assert_eq!(direct, *expected, "case {index}: bit-vector answer");
+            if proves_unsat(&solver) {
+                assert_eq!(
+                    direct,
+                    SatResult::Unsat,
+                    "case {index}: integer path overclaims"
+                );
+            }
+        }
     }
 }
