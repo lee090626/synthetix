@@ -594,17 +594,35 @@ fn compile_contracts_inner(
                         .is_some_and(|entry| entry.key == *key)
             })
             .collect();
-        let mut proven: Vec<Option<Result<Expr, String>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = wave
-                .iter()
-                .zip(&misses)
-                .map(|(linked, miss)| miss.then(|| scope.spawn(|| prove(linked))))
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.map(|h| h.join().expect("proof thread panicked")))
-                .collect()
+        // A fixed pool of at most one thread per core. Each thread keeps its own
+        // solver state and candidate buffers, so one thread per rule made peak
+        // memory grow with the rule count. Results go back by wave index, so the
+        // output order does not change.
+        let jobs: Vec<usize> = misses
+            .iter()
+            .enumerate()
+            .filter(|(_, miss)| **miss)
+            .map(|(index, _)| index)
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(jobs.len());
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<Option<Result<Expr, String>>>> =
+            std::sync::Mutex::new(vec![None; wave.len()]);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(&index) =
+                        jobs.get(next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let result = prove(wave[index]);
+                        results.lock().expect("proof results lock")[index] = Some(result);
+                    }
+                });
+            }
         });
+        let mut proven = results.into_inner().expect("proof results lock");
         for (index, linked) in wave.iter().copied().enumerate() {
             let id = &ContractId::from(linked);
             let key = keys[index].clone();
@@ -1547,6 +1565,18 @@ setInterval(async () => {
 </script>
 "#;
 
+/// Whether a `Host` header value (`name` or `name:port`) names this machine.
+fn is_local_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split_once(']').map_or("", |(name, _)| name),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
 fn handle_request(mut stream: TcpStream, output_dir: &Path, state: &Arc<Mutex<DevState>>) {
     // Without a timeout, one idle connection would block every later request.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -1562,6 +1592,17 @@ fn handle_request(mut stream: TcpStream, output_dir: &Path, state: &Arc<Mutex<De
     else {
         return;
     };
+    // A page on another site can point its own name at 127.0.0.1 (DNS
+    // rebinding); only requests that name this machine get an answer.
+    let host = request
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.trim());
+    if !host.is_some_and(is_local_host) {
+        respond_status(&mut stream, 403, "Forbidden");
+        return;
+    }
 
     if path == "/__synthetix/version" {
         let version = state.lock().map(|state| state.version).unwrap_or_default();
@@ -1602,7 +1643,12 @@ fn handle_request(mut stream: TcpStream, output_dir: &Path, state: &Arc<Mutex<De
     } else {
         relative
     };
-    if relative.contains("..") {
+    // Plain names only: `..`, `.`, or a drive prefix (`C:` on Windows) would
+    // let `join` leave the output folder, since a prefixed path replaces it.
+    if !Path::new(relative)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
         respond_status(&mut stream, 400, "Bad Request");
         return;
     }
@@ -2277,7 +2323,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (stream, _) = listener.accept().unwrap();
                 handle_request(stream, &output, &state);
             }
@@ -2295,7 +2341,36 @@ mod tests {
         assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
         assert!(page.contains("/__synthetix/status"));
         assert!(get("/app.wasm").starts_with("HTTP/1.1 404"));
+        assert!(get("/./index.html").starts_with("HTTP/1.1 400"));
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: attacker.example\r\n\r\n")
+            .unwrap();
+        let mut rebound = String::new();
+        stream.read_to_string(&mut rebound).unwrap();
+        assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn only_requests_naming_this_machine_are_local() {
+        for host in [
+            "localhost",
+            "localhost:5173",
+            "127.0.0.1:5173",
+            "[::1]:5173",
+            "LOCALHOST:5173",
+        ] {
+            assert!(is_local_host(host), "{host}");
+        }
+        for host in [
+            "attacker.example",
+            "localhost.attacker.example",
+            "127.0.0.2",
+            "[::1",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+        }
     }
 
     #[test]
@@ -2738,7 +2813,10 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   if (!window.synthetix) throw new Error('generated bundle did not start');
   window.synthetix.registerEffectAdapter(async () => window.synthetix.config.apiBaseUrl);
   const baseUrl = await window.synthetix.requestEffect({ name: 'config', inputs: [] });
-  process.stdout.write([window.synthetix.config.environment, window.synthetix.config.apiBaseUrl, baseUrl].join('|'));
+  let missing = '';
+  try { window.synthetix.call('toString', []); } catch (error) { missing = error.message; }
+  process.stdout.write([window.synthetix.config.environment, window.synthetix.config.apiBaseUrl, baseUrl,
+    String(missing.includes('Missing verified contract: toString'))].join('|'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
         let result = std::process::Command::new("node")
@@ -2756,7 +2834,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
         );
         assert_eq!(
             String::from_utf8(result.stdout).unwrap(),
-            "staging|https://api.example.invalid|https://api.example.invalid"
+            "staging|https://api.example.invalid|https://api.example.invalid|true"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
