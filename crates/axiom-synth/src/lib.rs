@@ -749,6 +749,8 @@ struct CegisState {
     required_samples: Option<Vec<bool>>,
     last_counterexample: Option<Vec<u32>>,
     max_samples: usize,
+    /// Index of the sample that rejected the last candidate; checked first.
+    last_rejection: std::cell::Cell<usize>,
 }
 
 impl CegisState {
@@ -763,6 +765,7 @@ impl CegisState {
             required_samples: None,
             last_counterexample: None,
             max_samples,
+            last_rejection: std::cell::Cell::new(0),
         })
     }
 
@@ -784,13 +787,32 @@ impl CegisState {
     }
 
     fn matches(&self, contract: &Contract, candidate: &Expr, offsets: Option<&[usize]>) -> bool {
-        matches_samples(
-            contract,
-            candidate,
-            &self.samples,
-            self.required_samples.as_deref(),
-            offsets,
-        )
+        // The answer is "every sample passes", so the order of the checks does
+        // not change it. Most candidates fail on the same sample, so start there.
+        let required = self
+            .required_samples
+            .as_deref()
+            .filter(|cache| cache.len() == self.samples.len());
+        let check = |index: usize| {
+            sample_matches(
+                contract,
+                candidate,
+                &self.samples[index],
+                required.map(|cache| cache[index]),
+                offsets,
+            )
+        };
+        let hint = self.last_rejection.get();
+        if hint < self.samples.len() && !check(hint) {
+            return false;
+        }
+        for index in 0..self.samples.len() {
+            if index != hint && !check(index) {
+                self.last_rejection.set(index);
+                return false;
+            }
+        }
+        true
     }
 
     fn observe(
@@ -994,15 +1016,15 @@ fn array_read_candidates(
 }
 
 fn typed_candidates(candidates: Vec<Expr>, contract: &Contract) -> Vec<Expr> {
-    let mut seen = HashSet::new();
-    candidates
-        .into_iter()
-        .map(canonicalize)
-        .filter(|candidate| {
-            candidate_type(candidate, contract) == Some(contract.return_type.clone())
-        })
-        .filter(|candidate| seen.insert(candidate.clone()))
-        .collect()
+    unique_in_order(
+        candidates
+            .into_iter()
+            .map(canonicalize)
+            .filter(|candidate| {
+                candidate_type(candidate, contract) == Some(contract.return_type.clone())
+            }),
+        usize::MAX,
+    )
 }
 
 fn candidate_type(expr: &Expr, contract: &Contract) -> Option<Type> {
@@ -1425,13 +1447,61 @@ fn combine_candidates(
 }
 
 fn dedupe_and_cap(candidates: Vec<Expr>, limit: usize) -> Vec<Expr> {
-    let mut seen = HashSet::new();
-    candidates
-        .into_iter()
-        .map(canonicalize)
-        .filter(|candidate| seen.insert(candidate.clone()))
-        .take(limit)
-        .collect()
+    unique_in_order(candidates.into_iter().map(canonicalize), limit)
+}
+
+/// Keeps the first copy of each structurally equal expression, in order, up to
+/// `limit`. Candidates are moved, not cloned: a hash only picks the bucket, and
+/// `==` decides whether two expressions are the same.
+fn unique_in_order(expressions: impl Iterator<Item = Expr>, limit: usize) -> Vec<Expr> {
+    const NONE: usize = usize::MAX;
+    let mut kept: Vec<Expr> = Vec::new();
+    // Most recent kept index for each hash, and the previous kept index with
+    // the same hash (`NONE` at the end of the chain).
+    let mut head: HashMap<u64, usize> = HashMap::new();
+    let mut previous: Vec<usize> = Vec::new();
+    for expr in expressions {
+        if kept.len() >= limit {
+            break;
+        }
+        let hash = expression_hash(&expr);
+        let mut cursor = head.get(&hash).copied().unwrap_or(NONE);
+        let mut duplicate = false;
+        while cursor != NONE {
+            if kept[cursor] == expr {
+                duplicate = true;
+                break;
+            }
+            cursor = previous[cursor];
+        }
+        if duplicate {
+            continue;
+        }
+        previous.push(head.get(&hash).copied().unwrap_or(NONE));
+        head.insert(hash, kept.len());
+        kept.push(expr);
+    }
+    kept
+}
+
+/// FNV-1a over the derived `Hash` bytes. Only used to choose a bucket, so it
+/// needs to be cheap, not collision-resistant.
+fn expression_hash(expr: &Expr) -> u64 {
+    struct Fnv(u64);
+    impl std::hash::Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for byte in bytes {
+                self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    use std::hash::Hash;
+    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    expr.hash(&mut hasher);
+    std::hash::Hasher::finish(&hasher)
 }
 
 fn timed_out(started: Instant, timeout: Option<Duration>) -> bool {
@@ -1535,6 +1605,8 @@ fn sample_satisfies_requirements(
     Ok(true)
 }
 
+/// Reference form of `CegisState::matches`, used by the tests.
+#[cfg(test)]
 fn matches_samples(
     contract: &Contract,
     candidate: &Expr,
@@ -1542,42 +1614,45 @@ fn matches_samples(
     required_samples: Option<&[bool]>,
     offsets: Option<&[usize]>,
 ) -> bool {
-    if let Some(required_samples) = required_samples.filter(|cache| cache.len() == samples.len()) {
-        samples
-            .iter()
-            .zip(required_samples)
-            .all(|(args, required)| {
-                let Ok(result) = candidate.try_eval(args) else {
-                    return false;
-                };
-                !required
-                    || contract.ensures.iter().all(|expr| {
-                        matches!(
-                            eval_spec(expr, contract, args, result, &HashMap::new(), offsets),
-                            Ok(Value::Bool(true))
-                        )
-                    })
-            })
-    } else {
-        samples.iter().all(|args| {
-            let Ok(result) = candidate.try_eval(args) else {
-                return false;
-            };
-            let requires = contract.requires.iter().all(|expr| {
-                matches!(
-                    eval_spec(expr, contract, args, result, &HashMap::new(), offsets),
-                    Ok(Value::Bool(true))
-                )
-            });
-            !requires
-                || contract.ensures.iter().all(|expr| {
-                    matches!(
-                        eval_spec(expr, contract, args, result, &HashMap::new(), offsets),
-                        Ok(Value::Bool(true))
-                    )
-                })
+    let required_samples = required_samples.filter(|cache| cache.len() == samples.len());
+    samples.iter().enumerate().all(|(index, args)| {
+        sample_matches(
+            contract,
+            candidate,
+            args,
+            required_samples.map(|cache| cache[index]),
+            offsets,
+        )
+    })
+}
+
+/// Whether the candidate gives a result the spec accepts for one sample.
+/// `required` is the cached "sample satisfies the requires" answer, if any.
+fn sample_matches(
+    contract: &Contract,
+    candidate: &Expr,
+    args: &[u32],
+    required: Option<bool>,
+    offsets: Option<&[usize]>,
+) -> bool {
+    let Ok(result) = candidate.try_eval(args) else {
+        return false;
+    };
+    let requires = required.unwrap_or_else(|| {
+        contract.requires.iter().all(|expr| {
+            matches!(
+                eval_spec(expr, contract, args, result, &HashMap::new(), offsets),
+                Ok(Value::Bool(true))
+            )
         })
-    }
+    });
+    !requires
+        || contract.ensures.iter().all(|expr| {
+            matches!(
+                eval_spec(expr, contract, args, result, &HashMap::new(), offsets),
+                Ok(Value::Bool(true))
+            )
+        })
 }
 
 fn contains_result_identifier(expr: &SpecExpr) -> bool {
@@ -2430,6 +2505,23 @@ mod tests {
     }
 
     #[test]
+    fn unique_in_order_keeps_first_copies_and_respects_limit() {
+        let a = Expr::Arg(0);
+        let b = Expr::Arg(1);
+        let c = Expr::Const(3);
+        let kept = unique_in_order(
+            vec![a.clone(), b.clone(), a.clone(), c.clone(), b.clone()].into_iter(),
+            usize::MAX,
+        );
+        assert_eq!(kept, vec![a.clone(), b.clone(), c]);
+        let capped = unique_in_order(
+            vec![a.clone(), a.clone(), b.clone(), Expr::Const(3)].into_iter(),
+            2,
+        );
+        assert_eq!(capped, vec![a, b]);
+    }
+
+    #[test]
     fn sample_requirement_cache_tracks_added_and_duplicate_counterexamples() {
         let contract =
             parse("contract positive(x: u32) -> u32 { requires x > 0; ensures result == x; }")
@@ -2442,6 +2534,7 @@ mod tests {
             required_samples: Some(vec![true]),
             last_counterexample: None,
             max_samples: 3,
+            last_rejection: std::cell::Cell::new(0),
         };
 
         assert!(
@@ -2530,6 +2623,7 @@ mod tests {
             required_samples: None,
             last_counterexample: None,
             max_samples: 1,
+            last_rejection: std::cell::Cell::new(0),
         };
         let timeout = Duration::from_millis(1);
         let expired = Instant::now() - timeout - Duration::from_millis(1);
