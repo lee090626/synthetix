@@ -1565,35 +1565,67 @@ setInterval(async () => {
 </script>
 "#;
 
-/// Whether a `Host` header value (`name` or `name:port`) names this machine.
+/// Whether a `Host` header value names this machine: `localhost` or `127.0.0.1`,
+/// or `[::1]` (brackets are only for IPv6), each optionally followed by `:port`
+/// where the port is digits. Letter case does not matter.
 fn is_local_host(host: &str) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(bracketed) => bracketed.split_once(']').map_or("", |(name, _)| name),
-        None => host.split(':').next().unwrap_or_default(),
+    fn is_port(port: &str) -> bool {
+        !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    fn is_local_name(name: &str) -> bool {
+        name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+    }
+    let (is_local, port) = match host.strip_prefix('[') {
+        Some(bracketed) => {
+            let Some((name, rest)) = bracketed.split_once(']') else {
+                return false;
+            };
+            let port = match rest {
+                "" => None,
+                _ => match rest.strip_prefix(':') {
+                    Some(port) => Some(port),
+                    None => return false,
+                },
+            };
+            (name.eq_ignore_ascii_case("::1"), port)
+        }
+        None => match host.split_once(':') {
+            Some((name, port)) => (is_local_name(name), Some(port)),
+            None => (is_local_name(host), None),
+        },
     };
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1"
-    )
+    is_local && port.is_none_or(is_port)
 }
 
 /// Whether a request path names only files inside the output folder. Every
 /// part must be a plain name: a `..` part, a root, or a drive prefix (`C:` on
 /// Windows) would let `join` leave the folder, since a prefixed path replaces it.
+/// A `.` part is refused too. `Path::components` drops a `.` in the middle, so
+/// it is checked on the raw text.
 fn is_plain_relative_path(relative: &str) -> bool {
     Path::new(relative)
         .components()
         .all(|part| matches!(part, std::path::Component::Normal(_)))
+        && !relative
+            .split(std::path::is_separator)
+            .any(|part| part == ".")
 }
 
 fn handle_request(mut stream: TcpStream, output_dir: &Path, state: &Arc<Mutex<DevState>>) {
     // Without a timeout, one idle connection would block every later request.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let mut request = [0_u8; 8192];
-    let Ok(size) = stream.read(&mut request) else {
-        return;
-    };
-    let request = String::from_utf8_lossy(&request[..size]);
+    // Read until the blank line that ends the headers. A request can arrive in
+    // several segments, and a single read could miss its Host line.
+    let mut request = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while request.len() < 8192 && !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(size) => request.extend_from_slice(&chunk[..size]),
+        }
+    }
+    request.truncate(8192);
+    let request = String::from_utf8_lossy(&request);
     let Some(path) = request
         .lines()
         .next()
@@ -1763,6 +1795,9 @@ button:hover { background: #1d4ed8; }
 #synthetix-provenance a { color: inherit; }
 #synthetix-error { position: fixed; inset: auto 1rem 1rem; max-height: 50vh; overflow: auto; padding: 1rem; white-space: pre-wrap; color: #fecaca; background: #450a0a; border: 1px solid #ef4444; border-radius: .5rem; }
 "#;
+
+#[cfg(test)]
+mod adversarial;
 
 #[cfg(test)]
 mod tests {

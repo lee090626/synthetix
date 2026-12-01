@@ -202,6 +202,9 @@ fn hash_build_inputs(
 }
 
 #[cfg(test)]
+mod adversarial;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
