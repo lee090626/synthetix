@@ -15,7 +15,7 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::Command,
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 /// Written into `.synthetix/run` after a build: the key of the sources, the
@@ -131,16 +131,21 @@ const report = (synthetix, transition) => {
 fn ensure_built(config: &Path, output: &Path) -> Result<(), String> {
     let key = build_key(config)?;
     let marker = output.join(BUILD_KEY);
-    if fs::read_to_string(&marker).is_ok_and(|saved| saved == key)
-        && output.join("app.js").is_file()
-        && output.join("app.wasm").is_file()
-    {
+    if cached_build_is_current(output, &key) {
         return Ok(());
     }
     // Removed first: a failed build must not leave a key that matches its old files.
     let _ = fs::remove_file(&marker);
     crate::web::build_with_options(config, output, None, false)?;
     fs::write(&marker, key).map_err(|error| format!("cannot write {}: {error}", marker.display()))
+}
+
+/// Whether `output` holds a build made from `key` whose bundle files are all
+/// still there. Removing any of them makes the build stale.
+fn cached_build_is_current(output: &Path, key: &str) -> bool {
+    fs::read_to_string(output.join(BUILD_KEY)).is_ok_and(|saved| saved == key)
+        && output.join("app.js").is_file()
+        && output.join("app.wasm").is_file()
 }
 
 /// A hash of the compiler binary, the semantics version, the config file and
@@ -150,27 +155,165 @@ fn build_key(config: &Path) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let meta =
         fs::metadata(&exe).map_err(|error| format!("cannot read {}: {error}", exe.display()))?;
-    let mut hasher = DefaultHasher::new();
-    // A rebuilt compiler may verify differently, so its binary is part of the key.
-    meta.len().hash(&mut hasher);
-    meta.modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .hash(&mut hasher);
-    axiom_parser::VERIFIED_SEMANTICS_VERSION.hash(&mut hasher);
+    let mut sources: Vec<(&Path, &[u8])> = project
+        .source_contents
+        .iter()
+        .map(|(path, text)| (path.as_path(), text.as_ref()))
+        .collect();
+    sources.sort_by(|a, b| a.0.cmp(b.0));
+    let config_bytes =
+        fs::read(config).map_err(|error| format!("cannot read {}: {error}", config.display()))?;
     // The parser also reads this variable, so a build made with it must not be
     // reused without it.
-    std::env::var("AXIOM_LEGACY_SYNTAX").ok().hash(&mut hasher);
-    let mut sources: Vec<_> = project.source_contents.iter().collect();
-    sources.sort_by(|a, b| a.0.cmp(b.0));
+    let legacy = std::env::var("AXIOM_LEGACY_SYNTAX").ok();
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    Ok(hash_build_inputs(
+        meta.len(),
+        modified,
+        &sources,
+        &config_bytes,
+        legacy.as_deref(),
+    ))
+}
+
+/// The build key of already-read inputs. `exe_len` and `exe_modified` stand in
+/// for the compiler binary: a rebuilt compiler may verify differently.
+fn hash_build_inputs(
+    exe_len: u64,
+    exe_modified: Option<Duration>,
+    sources: &[(&Path, &[u8])],
+    config: &[u8],
+    legacy: Option<&str>,
+) -> String {
+    let mut hasher = DefaultHasher::new();
+    exe_len.hash(&mut hasher);
+    exe_modified.hash(&mut hasher);
+    axiom_parser::VERIFIED_SEMANTICS_VERSION.hash(&mut hasher);
+    legacy.hash(&mut hasher);
     for (path, text) in sources {
         path.hash(&mut hasher);
         text.hash(&mut hasher);
     }
-    fs::read(config)
-        .map_err(|error| format!("cannot read {}: {error}", config.display()))?
-        .hash(&mut hasher);
-    Ok(format!("{:016x}", hasher.finish()))
+    config.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+#[cfg(test)]
+mod adversarial;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// One to three non-empty sources and a non-empty config, all random.
+    fn random_inputs(state: &mut u64) -> (Vec<(PathBuf, Vec<u8>)>, Vec<u8>) {
+        let count = 1 + xorshift(state) % 3;
+        let sources = (0..count)
+            .map(|index| {
+                let length = 1 + xorshift(state) % 40;
+                let text = (0..length).map(|_| xorshift(state) as u8).collect();
+                (PathBuf::from(format!("module{index}.ax")), text)
+            })
+            .collect();
+        let length = 1 + xorshift(state) % 40;
+        let config = (0..length).map(|_| xorshift(state) as u8).collect();
+        (sources, config)
+    }
+
+    fn key(sources: &[(PathBuf, Vec<u8>)], config: &[u8], legacy: Option<&str>) -> String {
+        let mut refs: Vec<(&Path, &[u8])> = sources
+            .iter()
+            .map(|(path, text)| (path.as_path(), text.as_slice()))
+            .collect();
+        refs.sort_by(|a, b| a.0.cmp(b.0));
+        hash_build_inputs(4096, Some(Duration::from_secs(7)), &refs, config, legacy)
+    }
+
+    /// Property: the key is a function of its inputs, and the legacy-syntax
+    /// setting is one of them. Turning it on, off, or to another value gives a
+    /// different key for the same sources and config.
+    #[test]
+    fn property_legacy_setting_changes_the_build_key() {
+        let mut state = 0xD1B5_4A32_D192_ED03;
+        for _ in 0..500 {
+            let (sources, config) = random_inputs(&mut state);
+            let off = key(&sources, &config, None);
+            let on = key(&sources, &config, Some("1"));
+            let other = key(&sources, &config, Some("0"));
+            assert_eq!(off, key(&sources, &config, None));
+            assert_ne!(off, on);
+            assert_ne!(on, other);
+            assert_ne!(off, other);
+        }
+    }
+
+    /// Property: flipping one bit of any source byte or config byte changes the key.
+    #[test]
+    fn property_one_bit_change_in_any_input_changes_the_build_key() {
+        let mut state = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..500 {
+            let (mut sources, mut config) = random_inputs(&mut state);
+            let before = key(&sources, &config, None);
+            let total: usize =
+                sources.iter().map(|(_, text)| text.len()).sum::<usize>() + config.len();
+            let mut target = xorshift(&mut state) as usize % total;
+            let mut flipped = false;
+            for (_, text) in sources.iter_mut() {
+                if target < text.len() {
+                    text[target] ^= 1;
+                    flipped = true;
+                    break;
+                }
+                target -= text.len();
+            }
+            if !flipped {
+                config[target] ^= 1;
+            }
+            assert_ne!(before, key(&sources, &config, None));
+        }
+    }
+
+    /// Property: the cache is used exactly when the marker holds the same key
+    /// and both bundle files exist. All twelve combinations are checked.
+    #[test]
+    fn property_cache_needs_matching_marker_and_both_bundle_files() {
+        let dir =
+            std::env::temp_dir().join(format!("synthetix-cache-property-{}", std::process::id()));
+        for marker in [None, Some("stale"), Some("key")] {
+            for js in [false, true] {
+                for wasm in [false, true] {
+                    let _ = fs::remove_dir_all(&dir);
+                    fs::create_dir_all(&dir).unwrap();
+                    if let Some(text) = marker {
+                        fs::write(dir.join(BUILD_KEY), text).unwrap();
+                    }
+                    if js {
+                        fs::write(dir.join("app.js"), "").unwrap();
+                    }
+                    if wasm {
+                        fs::write(dir.join("app.wasm"), "").unwrap();
+                    }
+                    let expected = marker == Some("key") && js && wasm;
+                    assert_eq!(
+                        cached_build_is_current(&dir, "key"),
+                        expected,
+                        "marker={marker:?} app.js={js} app.wasm={wasm}"
+                    );
+                }
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// Runs `args[0]` (a project folder) with the page options that follow.

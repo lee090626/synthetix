@@ -1565,26 +1565,67 @@ setInterval(async () => {
 </script>
 "#;
 
-/// Whether a `Host` header value (`name` or `name:port`) names this machine.
+/// Whether a `Host` header value names this machine: `localhost` or `127.0.0.1`,
+/// or `[::1]` (brackets are only for IPv6), each optionally followed by `:port`
+/// where the port is digits. Letter case does not matter.
 fn is_local_host(host: &str) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(bracketed) => bracketed.split_once(']').map_or("", |(name, _)| name),
-        None => host.split(':').next().unwrap_or_default(),
+    fn is_port(port: &str) -> bool {
+        !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    fn is_local_name(name: &str) -> bool {
+        name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+    }
+    let (is_local, port) = match host.strip_prefix('[') {
+        Some(bracketed) => {
+            let Some((name, rest)) = bracketed.split_once(']') else {
+                return false;
+            };
+            let port = match rest {
+                "" => None,
+                _ => match rest.strip_prefix(':') {
+                    Some(port) => Some(port),
+                    None => return false,
+                },
+            };
+            (name.eq_ignore_ascii_case("::1"), port)
+        }
+        None => match host.split_once(':') {
+            Some((name, port)) => (is_local_name(name), Some(port)),
+            None => (is_local_name(host), None),
+        },
     };
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1"
-    )
+    is_local && port.is_none_or(is_port)
+}
+
+/// Whether a request path names only files inside the output folder. Every
+/// part must be a plain name: a `..` part, a root, or a drive prefix (`C:` on
+/// Windows) would let `join` leave the folder, since a prefixed path replaces it.
+/// A `.` part is refused too. `Path::components` drops a `.` in the middle, so
+/// it is checked on the raw text.
+fn is_plain_relative_path(relative: &str) -> bool {
+    Path::new(relative)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+        && !relative
+            .split(std::path::is_separator)
+            .any(|part| part == ".")
 }
 
 fn handle_request(mut stream: TcpStream, output_dir: &Path, state: &Arc<Mutex<DevState>>) {
     // Without a timeout, one idle connection would block every later request.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let mut request = [0_u8; 8192];
-    let Ok(size) = stream.read(&mut request) else {
-        return;
-    };
-    let request = String::from_utf8_lossy(&request[..size]);
+    // Read until the blank line that ends the headers. A request can arrive in
+    // several segments, and a single read could miss its Host line.
+    let mut request = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while request.len() < 8192 && !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(size) => request.extend_from_slice(&chunk[..size]),
+        }
+    }
+    request.truncate(8192);
+    let request = String::from_utf8_lossy(&request);
     let Some(path) = request
         .lines()
         .next()
@@ -1643,12 +1684,7 @@ fn handle_request(mut stream: TcpStream, output_dir: &Path, state: &Arc<Mutex<De
     } else {
         relative
     };
-    // Plain names only: `..`, `.`, or a drive prefix (`C:` on Windows) would
-    // let `join` leave the output folder, since a prefixed path replaces it.
-    if !Path::new(relative)
-        .components()
-        .all(|part| matches!(part, std::path::Component::Normal(_)))
-    {
+    if !is_plain_relative_path(relative) {
         respond_status(&mut stream, 400, "Bad Request");
         return;
     }
@@ -1759,6 +1795,9 @@ button:hover { background: #1d4ed8; }
 #synthetix-provenance a { color: inherit; }
 #synthetix-error { position: fixed; inset: auto 1rem 1rem; max-height: 50vh; overflow: auto; padding: 1rem; white-space: pre-wrap; color: #fecaca; background: #450a0a; border: 1px solid #ef4444; border-radius: .5rem; }
 "#;
+
+#[cfg(test)]
+mod adversarial;
 
 #[cfg(test)]
 mod tests {
@@ -2352,24 +2391,83 @@ mod tests {
         server.join().unwrap();
     }
 
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Property: a Host value names this machine when its name part, compared
+    /// without case, is `localhost`, `127.0.0.1` or `::1`. The port does not
+    /// change that. A longer name that starts with a local name, or another
+    /// address in 127.0.0.0/8, never does.
     #[test]
-    fn only_requests_naming_this_machine_are_local() {
-        for host in [
-            "localhost",
-            "localhost:5173",
-            "127.0.0.1:5173",
-            "[::1]:5173",
-            "LOCALHOST:5173",
-        ] {
-            assert!(is_local_host(host), "{host}");
+    fn property_host_is_local_only_for_the_local_names_in_any_case() {
+        let mut state = 0x2545_F491_4F6C_DD1D;
+        let local = ["localhost", "127.0.0.1", "::1"];
+        let letters: Vec<char> = "abcdefghijklmnopqrstuvwxyz0123456789-".chars().collect();
+        for _ in 0..2000 {
+            let base = local[xorshift(&mut state) as usize % local.len()];
+            let cased: String = base
+                .chars()
+                .map(|c| {
+                    if xorshift(&mut state) % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let port = match xorshift(&mut state) % 3 {
+                0 => String::new(),
+                1 => format!(":{}", xorshift(&mut state) % 65536),
+                _ => ":5173".to_string(),
+            };
+            let host = if base == "::1" {
+                format!("[{cased}]{port}")
+            } else {
+                format!("{cased}{port}")
+            };
+            assert!(is_local_host(&host), "{host}");
+
+            let suffix: String = (0..1 + xorshift(&mut state) % 8)
+                .map(|_| letters[xorshift(&mut state) as usize % letters.len()])
+                .collect();
+            let longer = format!("{cased}.{suffix}{port}");
+            assert!(!is_local_host(&longer), "{longer}");
+
+            let octet = 2 + xorshift(&mut state) % 254;
+            let other = format!("127.0.0.{octet}{port}");
+            assert!(!is_local_host(&other), "{other}");
         }
-        for host in [
-            "attacker.example",
-            "localhost.attacker.example",
-            "127.0.0.2",
-            "[::1",
-        ] {
-            assert!(!is_local_host(host), "{host}");
+    }
+
+    /// Property: a request path with a `..` part is always refused, and an
+    /// accepted path always resolves inside the output folder.
+    #[test]
+    fn property_accepted_request_paths_stay_inside_the_output_folder() {
+        let mut state = 0x9E37_79B9_7F4A_7C15;
+        let output = Path::new("/project/.synthetix/dev");
+        let parts = ["index.html", "app.js", "assets", "..", ".", "", "C:", "a b"];
+        for _ in 0..2000 {
+            let count = 1 + xorshift(&mut state) as usize % 4;
+            let segments: Vec<&str> = (0..count)
+                .map(|_| parts[xorshift(&mut state) as usize % parts.len()])
+                .collect();
+            let relative = segments.join("/");
+            let accepted = is_plain_relative_path(&relative);
+            if segments.contains(&"..") {
+                assert!(!accepted, "{relative}");
+            }
+            if accepted {
+                let joined = output.join(&relative);
+                assert!(
+                    joined.starts_with(output),
+                    "{relative} -> {}",
+                    joined.display()
+                );
+            }
         }
     }
 
@@ -2813,10 +2911,15 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   if (!window.synthetix) throw new Error('generated bundle did not start');
   window.synthetix.registerEffectAdapter(async () => window.synthetix.config.apiBaseUrl);
   const baseUrl = await window.synthetix.requestEffect({ name: 'config', inputs: [] });
-  let missing = '';
-  try { window.synthetix.call('toString', []); } catch (error) { missing = error.message; }
+  // Every name on Object.prototype, and one on no prototype, must be refused
+  // with a missing-contract error rather than answered by the runtime.
+  const names = [...Object.getOwnPropertyNames(Object.prototype), 'nope'];
+  const answered = names.filter((name) => {
+    try { window.synthetix.call(name, []); return true; }
+    catch (error) { return !String(error.message).includes('Missing verified contract: ' + name); }
+  });
   process.stdout.write([window.synthetix.config.environment, window.synthetix.config.apiBaseUrl, baseUrl,
-    String(missing.includes('Missing verified contract: toString'))].join('|'));
+    String(answered.length === 0)].join('|'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
         let result = std::process::Command::new("node")
