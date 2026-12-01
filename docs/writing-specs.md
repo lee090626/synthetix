@@ -396,7 +396,8 @@ More types:
 | A promise naming two fields of a record answer (`answer.tax <= answer.goods`) | A promise on each field |
 | A record answer whose field is a record | Answer the inner record from its own rule |
 | Lists of a fixed size holding a type (`sizes[3]: Size`) | A list of any length (`sizes[n]`) |
-| Calling a rule from another rule when it takes a list and its answer is not one `sum`: `repeat`, recursion, `min`, `max`, a list answer, or a rule in another file | Call it from `--emit` or `axiom run` |
+| Calling a `repeat` or recursive rule from another rule | Not yet: the build stops with `unknown contract call` |
+| Calling a list rule from another rule when its answer is not one `sum`, `min` or `max` (for example `prices - 1`) | Not yet: the build stops with `unknown contract call`, in the same file or another |
 | A promise about `sum(lines.price * lines.qty)` (as for two lists, above) | A promise that follows from the ranges |
 
 ### Numbers must stay in range

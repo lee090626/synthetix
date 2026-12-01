@@ -30,11 +30,14 @@ does not. The detailed rules are in [semantics.md](semantics.md) and
 - **The rule decides what is correct.** Synthetix proves the app computes
   exactly what the rule says; whether the rule matches your intent is for you
   to read and judge.
-- **Old syntax removed from user files.** Loops, recursion, records,
-  growable lists, and property-only results (`ensures`) exist in the engine
-  but have no simple syntax yet. Tables (`table of`) keep rows on the page but
-  cannot be passed to a rule; add each row's numbers into running totals
-  instead (see examples/group-settle).
+- **Old syntax removed from user files.** Property-only results (`ensures`)
+  exist in the engine but have no simple syntax yet. Tables (`table of`) keep
+  rows on the page but cannot be passed to a rule; add each row's numbers into
+  running totals instead (see examples/group-settle).
+- **A rule that repeats or recurses cannot be called from another rule.** It
+  answers on its own (`repeat` in examples/repeat, self-calls in
+  examples/recursion), but a rule that calls it fails with `unknown contract
+  call`.
 - **Some number forms do not mix.** A button passes values only to a rule with
   the same decimal places, and a rule uses a rule from another file only with
   the same places; pages calculate only with values that cannot be negative.
