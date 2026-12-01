@@ -286,10 +286,8 @@ fn search_with_options(
         metrics.peak_sample_count = cegis.samples.len();
         metrics.peak_resource_estimate_bytes = cegis.samples.len().saturating_mul(bytes_per_sample);
     }
-    let reusable_offsets = options
-        .timeout
-        .is_none()
-        .then_some(argument_offsets.as_slice());
+    // The layout depends only on the parameters, so every search reuses it, bounded or not.
+    let reusable_offsets = Some(argument_offsets.as_slice());
     let sample_evaluation_started = metrics.as_ref().is_some().then(Instant::now);
     let cache_result = if should_cache_requirements(contract, options.timeout) {
         cegis.cache_requirements(contract, reusable_offsets, started, options.timeout)
@@ -937,7 +935,9 @@ pub fn check_requires(contract: &Contract, args: &[u32]) -> Result<(), String> {
     }
 
     for expr in &contract.requires {
-        match eval_spec(expr, contract, args, 0, &HashMap::new(), None)? {
+        match eval_spec(expr, contract, args, 0, &mut Locals::new(), None)
+            .map_err(|error| error.to_string())?
+        {
             Value::Bool(true) => {}
             Value::Bool(false) => return Err("input violates a requires clause".to_string()),
             Value::U32(_) | Value::I32(_) | Value::Array(_) => {
@@ -1592,7 +1592,7 @@ fn sample_satisfies_requirements(
             return Err(SampleError::Timeout);
         }
         let satisfied = matches!(
-            eval_spec(expr, contract, args, result, &HashMap::new(), offsets),
+            eval_spec(expr, contract, args, result, &mut Locals::new(), offsets),
             Ok(Value::Bool(true))
         );
         if timed_out(started, timeout) {
@@ -1635,13 +1635,13 @@ fn sample_matches(
     required: Option<bool>,
     offsets: Option<&[usize]>,
 ) -> bool {
-    let Ok(result) = candidate.try_eval(args) else {
+    let Ok(result) = candidate.eval_checked(args) else {
         return false;
     };
     let requires = required.unwrap_or_else(|| {
         contract.requires.iter().all(|expr| {
             matches!(
-                eval_spec(expr, contract, args, result, &HashMap::new(), offsets),
+                eval_spec(expr, contract, args, result, &mut Locals::new(), offsets),
                 Ok(Value::Bool(true))
             )
         })
@@ -1649,7 +1649,7 @@ fn sample_matches(
     !requires
         || contract.ensures.iter().all(|expr| {
             matches!(
-                eval_spec(expr, contract, args, result, &HashMap::new(), offsets),
+                eval_spec(expr, contract, args, result, &mut Locals::new(), offsets),
                 Ok(Value::Bool(true))
             )
         })
@@ -1706,35 +1706,157 @@ fn requirements_are_candidate_independent(contract: &Contract) -> bool {
             .all(|expr| !contains_result_identifier(expr))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Value {
     U32(u32),
     I32(i32),
     Bool(bool),
-    Array(Vec<u32>),
+    Array(ArrayValue),
 }
 
-fn checked_sample_index(index: Value, length: usize) -> Result<usize, String> {
+/// A fixed array value, held inline. A verified array has at most
+/// `MAX_VERIFIED_ARRAY_LEN` words, so copying one never allocates. Words past
+/// `len` stay zero, which makes the derived equality compare the arrays.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArrayValue {
+    len: usize,
+    words: [u32; axiom_parser::MAX_VERIFIED_ARRAY_LEN],
+}
+
+impl ArrayValue {
+    fn from_words(words: &[u32]) -> Option<ArrayValue> {
+        if words.len() > axiom_parser::MAX_VERIFIED_ARRAY_LEN {
+            return None;
+        }
+        let mut array = ArrayValue {
+            len: words.len(),
+            words: [0; axiom_parser::MAX_VERIFIED_ARRAY_LEN],
+        };
+        array.words[..words.len()].copy_from_slice(words);
+        Some(array)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl std::ops::Index<usize> for ArrayValue {
+    type Output = u32;
+
+    fn index(&self, index: usize) -> &u32 {
+        &self.words[..self.len][index]
+    }
+}
+
+impl std::ops::IndexMut<usize> for ArrayValue {
+    fn index_mut(&mut self, index: usize) -> &mut u32 {
+        let len = self.len;
+        &mut self.words[..len][index]
+    }
+}
+
+/// Why a spec does not evaluate. It is built without allocating, so the search
+/// can discard it for every rejected candidate; `Display` gives the text.
+#[derive(Debug)]
+enum SpecError<'a> {
+    Message(&'static str),
+    UnknownIdentifier(&'a str),
+    MissingArgument(&'a str),
+    UnresolvedCall(&'a str),
+    IndexOutOfBounds(usize),
+    IncompatibleOperands(&'a BinaryOp),
+    Layout(String),
+}
+
+impl std::fmt::Display for SpecError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpecError::Message(message) => f.write_str(message),
+            SpecError::UnknownIdentifier(name) => write!(f, "unknown identifier: {name}"),
+            SpecError::MissingArgument(name) => write!(f, "missing argument: {name}"),
+            SpecError::UnresolvedCall(name) => write!(
+                f,
+                "unresolved contract call: {name}; link the project before synthesis"
+            ),
+            SpecError::IndexOutOfBounds(index) => {
+                write!(f, "fixed array index {index} is out of bounds")
+            }
+            SpecError::IncompatibleOperands(op) => {
+                write!(f, "operator {op:?} has incompatible operands")
+            }
+            SpecError::Layout(message) => f.write_str(message),
+        }
+    }
+}
+
+/// The `let` names in scope, innermost last. The first few live inline, so
+/// binding a name allocates nothing in the usual case. Deeper nesting spills
+/// to a Vec.
+struct Locals<'a> {
+    inline: [(&'a str, Value); INLINE_LOCALS],
+    inline_len: usize,
+    spilled: Vec<(&'a str, Value)>,
+}
+
+const INLINE_LOCALS: usize = 8;
+
+impl<'a> Locals<'a> {
+    fn new() -> Locals<'a> {
+        Locals {
+            inline: [("", Value::U32(0)); INLINE_LOCALS],
+            inline_len: 0,
+            spilled: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, name: &'a str, value: Value) {
+        if self.inline_len < INLINE_LOCALS {
+            self.inline[self.inline_len] = (name, value);
+            self.inline_len += 1;
+        } else {
+            self.spilled.push((name, value));
+        }
+    }
+
+    fn pop(&mut self) {
+        if self.spilled.pop().is_none() {
+            self.inline_len -= 1;
+        }
+    }
+
+    /// The innermost binding of `name`, if any.
+    fn get(&self, name: &str) -> Option<Value> {
+        self.spilled
+            .iter()
+            .rev()
+            .chain(self.inline[..self.inline_len].iter().rev())
+            .find(|(bound, _)| *bound == name)
+            .map(|(_, value)| *value)
+    }
+}
+
+fn checked_sample_index<'a>(index: Value, length: usize) -> Result<usize, SpecError<'a>> {
     let index = match index {
         Value::U32(index) => index as usize,
         Value::I32(index) if index >= 0 => index as usize,
-        Value::I32(_) => return Err("fixed array index is negative".to_string()),
-        _ => return Err("array index must be u32 or i32".to_string()),
+        Value::I32(_) => return Err(SpecError::Message("fixed array index is negative")),
+        _ => return Err(SpecError::Message("array index must be u32 or i32")),
     };
     if index >= length {
-        return Err(format!("fixed array index {index} is out of bounds"));
+        return Err(SpecError::IndexOutOfBounds(index));
     }
     Ok(index)
 }
 
-fn eval_spec(
-    expr: &SpecExpr,
+fn eval_spec<'a>(
+    expr: &'a SpecExpr,
     contract: &Contract,
     args: &[u32],
     result: u32,
-    locals: &HashMap<String, Value>,
+    locals: &mut Locals<'a>,
     offsets: Option<&[usize]>,
-) -> Result<Value, String> {
+) -> Result<Value, SpecError<'a>> {
     match expr {
         SpecExpr::Ident(name) if name == "result" => {
             if contract.return_type == Type::Bool {
@@ -1745,26 +1867,36 @@ fn eval_spec(
                 Ok(Value::U32(result))
             }
         }
-        SpecExpr::Ident(name) if locals.contains_key(name) => Ok(locals[name].clone()),
         SpecExpr::Ident(name) => {
+            if let Some(value) = locals.get(name) {
+                return Ok(value);
+            }
             let index = contract
                 .params
                 .iter()
                 .position(|param| param.name == *name)
-                .ok_or_else(|| format!("unknown identifier: {name}"))?;
+                .ok_or(SpecError::UnknownIdentifier(name.as_str()))?;
             let offset = match offsets {
                 Some(offsets) => offsets[index],
-                None => axiom_parser::verified_abi_layout(&contract.params)?.0[index],
+                None => {
+                    axiom_parser::verified_abi_layout(&contract.params)
+                        .map_err(SpecError::Layout)?
+                        .0[index]
+                }
             };
             let value = args
                 .get(offset)
                 .copied()
-                .ok_or_else(|| format!("missing argument: {name}"))?;
+                .ok_or(SpecError::MissingArgument(name.as_str()))?;
             match contract.params[index].ty {
                 Type::Bool => Ok(Value::Bool(value != 0)),
                 Type::I32 => Ok(Value::I32(value as i32)),
                 Type::FixedArray(_, length) => {
-                    Ok(Value::Array(args[offset..offset + length].to_vec()))
+                    ArrayValue::from_words(&args[offset..offset + length])
+                        .map(Value::Array)
+                        .ok_or(SpecError::Message(
+                            "verified array is longer than the verified limit",
+                        ))
                 }
                 _ => Ok(Value::U32(value)),
             }
@@ -1776,13 +1908,17 @@ fn eval_spec(
                 Value::Array(elements) if field == "length" => {
                     Ok(Value::U32(elements.len() as u32))
                 }
-                _ => Err("field access is only supported for fixed array length".to_string()),
+                _ => Err(SpecError::Message(
+                    "field access is only supported for fixed array length",
+                )),
             }
         }
         SpecExpr::Index(array, index) => {
             let Value::Array(elements) = eval_spec(array, contract, args, result, locals, offsets)?
             else {
-                return Err("indexed reads require a fixed verified array".to_string());
+                return Err(SpecError::Message(
+                    "indexed reads require a fixed verified array",
+                ));
             };
             let index = eval_spec(index, contract, args, result, locals, offsets)?;
             let index = checked_sample_index(index, elements.len())?;
@@ -1792,34 +1928,37 @@ fn eval_spec(
             let Value::Array(mut elements) =
                 eval_spec(array, contract, args, result, locals, offsets)?
             else {
-                return Err("array_update requires a fixed verified array".to_string());
+                return Err(SpecError::Message(
+                    "array_update requires a fixed verified array",
+                ));
             };
             let index = eval_spec(index, contract, args, result, locals, offsets)?;
             let index = checked_sample_index(index, elements.len())?;
             let Value::U32(value) = eval_spec(value, contract, args, result, locals, offsets)?
             else {
-                return Err("array update value must be u32".to_string());
+                return Err(SpecError::Message("array update value must be u32"));
             };
             elements[index] = value;
             Ok(Value::Array(elements))
         }
-        SpecExpr::For { .. } => {
-            Err("bounded loops are only allowed in fn implementation expressions".to_string())
-        }
-        SpecExpr::Text(_) | SpecExpr::List(_) | SpecExpr::Record { .. } => {
-            Err("non-scalar expressions cannot be synthesized".to_string())
-        }
+        SpecExpr::For { .. } => Err(SpecError::Message(
+            "bounded loops are only allowed in fn implementation expressions",
+        )),
+        SpecExpr::Text(_) | SpecExpr::List(_) | SpecExpr::Record { .. } => Err(SpecError::Message(
+            "non-scalar expressions cannot be synthesized",
+        )),
         SpecExpr::Let(name, value, body) => {
-            let value = eval_spec(value, contract, args, result, locals, offsets)?;
-            let mut nested = locals.clone();
-            nested.insert(name.clone(), value);
-            eval_spec(body, contract, args, result, &nested, offsets)
+            let bound = eval_spec(value, contract, args, result, locals, offsets)?;
+            locals.push(name.as_str(), bound);
+            let outcome = eval_spec(body, contract, args, result, locals, offsets);
+            locals.pop();
+            outcome
         }
         SpecExpr::If(condition, then_branch, else_branch) => {
             let condition = match eval_spec(condition, contract, args, result, locals, offsets)? {
                 Value::Bool(value) => value,
                 Value::U32(_) | Value::I32(_) | Value::Array(_) => {
-                    return Err("if condition must be boolean".to_string());
+                    return Err(SpecError::Message("if condition must be boolean"));
                 }
             };
             if condition {
@@ -1828,9 +1967,7 @@ fn eval_spec(
                 eval_spec(else_branch, contract, args, result, locals, offsets)
             }
         }
-        SpecExpr::Call(name, _) => Err(format!(
-            "unresolved contract call: {name}; link the project before synthesis"
-        )),
+        SpecExpr::Call(name, _) => Err(SpecError::UnresolvedCall(name.as_str())),
         SpecExpr::Binary(op, lhs, rhs) => {
             let lhs = eval_spec(lhs, contract, args, result, locals, offsets)?;
             let rhs = eval_spec(rhs, contract, args, result, locals, offsets)?;
@@ -1850,7 +1987,7 @@ fn eval_spec(
                 (BinaryOp::SubChecked, Value::U32(lhs), Value::U32(rhs)) => lhs
                     .checked_sub(rhs)
                     .map(Value::U32)
-                    .ok_or_else(|| "subtraction below 0".to_string()),
+                    .ok_or(SpecError::Message("subtraction below 0")),
                 (BinaryOp::SubWrap, Value::U32(lhs), Value::U32(rhs)) => {
                     Ok(Value::U32(lhs.wrapping_sub(rhs)))
                 }
@@ -1869,18 +2006,18 @@ fn eval_spec(
                 (BinaryOp::Div, Value::U32(lhs), Value::U32(rhs)) => lhs
                     .checked_div(rhs)
                     .map(Value::U32)
-                    .ok_or_else(|| "division by zero".to_string()),
+                    .ok_or(SpecError::Message("division by zero")),
                 (BinaryOp::Rem, Value::U32(lhs), Value::U32(rhs)) => lhs
                     .checked_rem(rhs)
                     .map(Value::U32)
-                    .ok_or_else(|| "division by zero".to_string()),
+                    .ok_or(SpecError::Message("division by zero")),
                 (BinaryOp::Div, lhs @ Value::I32(_), rhs)
                 | (BinaryOp::Div, lhs, rhs @ Value::I32(_))
                     if let (Some(lhs), Some(rhs)) = (signed_bits(&lhs), signed_bits(&rhs)) =>
                 {
                     lhs.checked_div(rhs)
                         .map(Value::I32)
-                        .ok_or_else(|| "division by zero or overflow".to_string())
+                        .ok_or(SpecError::Message("division by zero or overflow"))
                 }
                 (BinaryOp::Rem, lhs @ Value::I32(_), rhs)
                 | (BinaryOp::Rem, lhs, rhs @ Value::I32(_))
@@ -1888,7 +2025,7 @@ fn eval_spec(
                 {
                     lhs.checked_rem(rhs)
                         .map(Value::I32)
-                        .ok_or_else(|| "division by zero or overflow".to_string())
+                        .ok_or(SpecError::Message("division by zero or overflow"))
                 }
                 (BinaryOp::MulWrap, Value::I32(lhs), Value::I32(rhs)) => {
                     Ok(Value::I32(lhs.wrapping_mul(rhs)))
@@ -1989,7 +2126,7 @@ fn eval_spec(
                 }
                 (BinaryOp::And, Value::Bool(lhs), Value::Bool(rhs)) => Ok(Value::Bool(lhs && rhs)),
                 (BinaryOp::Or, Value::Bool(lhs), Value::Bool(rhs)) => Ok(Value::Bool(lhs || rhs)),
-                _ => Err(format!("operator {:?} has incompatible operands", op)),
+                _ => Err(SpecError::IncompatibleOperands(op)),
             }
         }
     }
@@ -2194,6 +2331,9 @@ fn is_i32_expr(expr: &SpecExpr, contract: &Contract) -> bool {
         Ok(Type::I32)
     )
 }
+
+#[cfg(test)]
+mod alloc_probe;
 
 #[cfg(test)]
 mod tests {

@@ -61,6 +61,33 @@ pub enum Expr {
     },
 }
 
+/// Why an expression traps. It is the error of [`Expr::try_eval`] without the
+/// text, so a caller that discards failures (the synthesis search does, for
+/// every candidate) never allocates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trap {
+    MissingArgument(u8),
+    DivisionByZero,
+    DivisionByZeroOrOverflow,
+    ArrayIndexOutOfBounds(u64),
+    GuardFailed,
+}
+
+impl Trap {
+    /// The message [`Expr::try_eval`] reports for this trap.
+    pub fn message(self) -> Cow<'static, str> {
+        match self {
+            Trap::MissingArgument(idx) => Cow::Owned(format!("missing argument {idx}")),
+            Trap::DivisionByZero => Cow::Borrowed("division by zero"),
+            Trap::DivisionByZeroOrOverflow => Cow::Borrowed("division by zero or overflow"),
+            Trap::ArrayIndexOutOfBounds(index) => {
+                Cow::Owned(format!("fixed array index {index} is out of bounds"))
+            }
+            Trap::GuardFailed => Cow::Borrowed("verified runtime guard failed"),
+        }
+    }
+}
+
 impl Expr {
     /// Evaluates the expression given input arguments.
     /// All arithmetic operations enforce strict wrapping semantics (modulo 2^32).
@@ -69,10 +96,15 @@ impl Expr {
             .expect("invalid AMI expression evaluation")
     }
 
-    /// 32-bit evaluation; see [`Expr::try_eval_bits`].
-    /// Allocates nothing unless it fails on a missing argument or array
-    /// index: the synthesis search runs it for every candidate and sample.
+    /// 32-bit evaluation; see [`Expr::try_eval_bits`]. The error text is built
+    /// only on failure. Use [`Expr::eval_checked`] where failures are discarded.
     pub fn try_eval(&self, args: &[u32]) -> Result<u32, Cow<'static, str>> {
+        self.eval_checked(args).map_err(Trap::message)
+    }
+
+    /// [`Expr::try_eval`] with the trap as a [`Trap`] value. It allocates on no
+    /// path: the synthesis search runs it for every candidate and sample.
+    pub fn eval_checked(&self, args: &[u32]) -> Result<u32, Trap> {
         self.eval_in(&|idx| args.get(idx).map(|arg| u64::from(*arg)), 32)
             .map(|value| value as u32)
     }
@@ -82,14 +114,10 @@ impl Expr {
     /// two's complement of that width.
     pub fn try_eval_bits(&self, args: &[u64], bits: u32) -> Result<u64, String> {
         self.eval_in(&|idx| args.get(idx).copied(), bits)
-            .map_err(Cow::into_owned)
+            .map_err(|trap| trap.message().into_owned())
     }
 
-    fn eval_in(
-        &self,
-        arg: &dyn Fn(usize) -> Option<u64>,
-        bits: u32,
-    ) -> Result<u64, Cow<'static, str>> {
+    fn eval_in(&self, arg: &dyn Fn(usize) -> Option<u64>, bits: u32) -> Result<u64, Trap> {
         let mask = if bits == 64 {
             u64::MAX
         } else {
@@ -100,9 +128,8 @@ impl Expr {
             ((value << shift) as i64) >> shift
         };
         let eval = |expr: &Expr| expr.eval_in(arg, bits);
-        let pair = |lhs: &Expr, rhs: &Expr| -> Result<(u64, u64), Cow<'static, str>> {
-            Ok((eval(lhs)?, eval(rhs)?))
-        };
+        let pair =
+            |lhs: &Expr, rhs: &Expr| -> Result<(u64, u64), Trap> { Ok((eval(lhs)?, eval(rhs)?)) };
         let flag = |value: bool| u64::from(value);
         let signed_op = |lhs: &Expr, rhs: &Expr, op: fn(i64, i64) -> Option<i64>| {
             let (l, r) = pair(lhs, rhs)?;
@@ -110,16 +137,14 @@ impl Expr {
             // i32::MIN / -1 (or i64::MIN / -1) does not fit and traps in WebAssembly.
             let min = signed(1u64 << (bits - 1));
             if r == 0 || (l == min && r == -1) {
-                return Err("division by zero or overflow".into());
+                return Err(Trap::DivisionByZeroOrOverflow);
             }
             op(l, r)
                 .map(|value| value as u64 & mask)
-                .ok_or(Cow::Borrowed("division by zero or overflow"))
+                .ok_or(Trap::DivisionByZeroOrOverflow)
         };
         let value = match self {
-            Expr::Arg(idx) => {
-                arg(*idx as usize).ok_or_else(|| format!("missing argument {idx}"))?
-            }
+            Expr::Arg(idx) => arg(*idx as usize).ok_or(Trap::MissingArgument(*idx))?,
             Expr::Const(val) => *val,
             Expr::Add(lhs, rhs) => {
                 let (l, r) = pair(lhs, rhs)?;
@@ -135,11 +160,11 @@ impl Expr {
             }
             Expr::Div(lhs, rhs) => {
                 let (l, r) = pair(lhs, rhs)?;
-                l.checked_div(r).ok_or(Cow::Borrowed("division by zero"))?
+                l.checked_div(r).ok_or(Trap::DivisionByZero)?
             }
             Expr::Rem(lhs, rhs) => {
                 let (l, r) = pair(lhs, rhs)?;
-                l.checked_rem(r).ok_or(Cow::Borrowed("division by zero"))?
+                l.checked_rem(r).ok_or(Trap::DivisionByZero)?
             }
             Expr::SDiv(lhs, rhs) => signed_op(lhs, rhs, i64::checked_div)?,
             Expr::SRem(lhs, rhs) => signed_op(lhs, rhs, i64::checked_rem)?,
@@ -187,14 +212,12 @@ impl Expr {
                 let element = usize::try_from(index)
                     .ok()
                     .and_then(|index| elements.get(index))
-                    .ok_or_else(|| {
-                        Cow::Owned(format!("fixed array index {index} is out of bounds"))
-                    })?;
+                    .ok_or(Trap::ArrayIndexOutOfBounds(index))?;
                 eval(element)?
             }
             Expr::Guard { condition, value } => {
                 if eval(condition)? == 0 {
-                    return Err("verified runtime guard failed".into());
+                    return Err(Trap::GuardFailed);
                 }
                 eval(value)?
             }
