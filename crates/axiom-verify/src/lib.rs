@@ -1,9 +1,11 @@
 //! SMT verification for the initial u32 contract subset.
 
 use std::{collections::HashMap, time::Instant};
+mod lower;
+mod symbolic;
 
 use axiom_ami::Expr;
-use axiom_parser::{BinaryOp, Contract, Span, SpecExpr, Type};
+use axiom_parser::{Contract, Span, SpecExpr, Type};
 use z3::{
     SatResult, Solver,
     ast::{BV, Bool},
@@ -23,7 +25,7 @@ pub(crate) fn bits() -> u32 {
 }
 
 /// A written number, rejected when it does not fit the contract's words.
-fn literal(value: u64) -> Result<u64, String> {
+pub(crate) fn literal(value: u64) -> Result<u64, String> {
     if value > mask() {
         return Err(format!(
             "{value} is above {}; add `with big numbers` to the name line",
@@ -33,7 +35,7 @@ fn literal(value: u64) -> Result<u64, String> {
     Ok(value)
 }
 
-fn mask() -> u64 {
+pub(crate) fn mask() -> u64 {
     u64::MAX >> (64 - bits())
 }
 
@@ -175,7 +177,8 @@ fn check_preconditions_inner(
     }
     for clause in &contract.requires {
         let translation_started = metrics.as_ref().is_some().then(Instant::now);
-        let defined_result = spec_definedness(clause, contract, &args, &result, &HashMap::new());
+        let defined_result =
+            symbolic::definedness(clause, &contract_inputs(contract, &args, &result), None);
         if let (Some(metrics), Some(started)) = (metrics.as_deref_mut(), translation_started) {
             metrics.precondition_translation_time_ns += started.elapsed().as_nanos();
         }
@@ -406,7 +409,13 @@ fn check_contract_inner(
     let ensures_defined = contract
         .ensures
         .iter()
-        .map(|clause| spec_definedness(clause, contract, &args, &result, &HashMap::new()))
+        .map(|clause| {
+            symbolic::definedness(
+                clause,
+                &contract_inputs(contract, &args, &result),
+                Some(&contract.return_type),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let ensures_defined = Bool::and(&ensures_defined.iter().collect::<Vec<_>>());
     if let Err(error) = require_defined_when(
@@ -451,6 +460,8 @@ fn check_contract_inner(
 
 /// Lowers a `fn` return expression into the AMI shared by verification and WASM.
 /// Structurally recursive self-calls are statically unrolled to the depth bound.
+/// Lowers a `fn` return expression into the AMI shared by verification and WASM.
+/// Structurally recursive self-calls are statically unrolled to the depth bound.
 pub fn implementation_to_ami(contract: &Contract) -> Result<Expr, String> {
     let _width = Width::of(contract);
     if contract.kind != axiom_parser::DeclarationKind::Function {
@@ -461,600 +472,20 @@ pub fn implementation_to_ami(contract: &Contract) -> Result<Expr, String> {
         .implementation
         .as_ref()
         .ok_or_else(|| "fn declaration has no return expression".to_string())?;
-    let types = contract
+    let params = contract
         .params
         .iter()
         .map(|param| (param.name.clone(), param.ty.clone()))
-        .collect::<HashMap<_, _>>();
-    match lower_implementation_value(implementation, contract, &types, &HashMap::new(), 0)? {
-        LoweredImplementation::Scalar {
-            expr,
-            defined: Expr::Const(1),
-        } => Ok(expr),
-        LoweredImplementation::Scalar { expr, defined } => Ok(Expr::Guard {
-            condition: Box::new(defined),
-            value: Box::new(expr),
-        }),
-        LoweredImplementation::Array { .. } => {
-            Err("fn return expression must be scalar".to_string())
-        }
-    }
-}
-
-#[derive(Clone)]
-enum LoweredImplementation {
-    Scalar { expr: Expr, defined: Expr },
-    Array { elements: Vec<Expr>, defined: Expr },
-}
-
-fn lower_implementation_value(
-    expr: &SpecExpr,
-    contract: &Contract,
-    types: &HashMap<String, Type>,
-    values: &HashMap<String, LoweredImplementation>,
-    recursion_depth: u32,
-) -> Result<LoweredImplementation, String> {
-    match expr {
-        SpecExpr::Ident(name) => {
-            if name == "result" {
-                return Err("result is not available in a fn return expression".to_string());
-            }
-            if let Some(value) = values.get(name) {
-                return Ok(value.clone());
-            }
-            let index = contract
-                .params
-                .iter()
-                .position(|param| param.name == *name)
-                .ok_or_else(|| format!("unknown identifier: {name}"))?;
-            let (offsets, _) = axiom_parser::verified_abi_layout(&contract.params)?;
-            let offset = offsets[index];
-            match &contract.params[index].ty {
-                Type::FixedArray(_, length) => Ok(LoweredImplementation::Array {
-                    elements: (0..*length)
-                        .map(|element| {
-                            let argument = offset + element;
-                            u8::try_from(argument).map(Expr::Arg).map_err(|_| {
-                                "verified ABI exceeds 256 flattened inputs".to_string()
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    defined: Expr::Const(1),
-                }),
-                _ => Ok(LoweredImplementation::Scalar {
-                    expr: Expr::Arg(
-                        u8::try_from(offset)
-                            .map_err(|_| "verified ABI exceeds 256 flattened inputs".to_string())?,
-                    ),
-                    defined: Expr::Const(1),
-                }),
-            }
-        }
-        SpecExpr::Number(value) => Ok(LoweredImplementation::Scalar {
-            expr: Expr::Const(literal(*value)?),
-            defined: Expr::Const(1),
-        }),
-        SpecExpr::Bool(value) => Ok(LoweredImplementation::Scalar {
-            expr: Expr::Const(u64::from(*value)),
-            defined: Expr::Const(1),
-        }),
-        SpecExpr::Let(name, value, body) => {
-            let lowered =
-                lower_implementation_value(value, contract, types, values, recursion_depth)?;
-            let value_type = axiom_parser::type_of_expr(value, types, None)?;
-            let mut nested_types = types.clone();
-            nested_types.insert(name.clone(), value_type);
-            let mut nested_values = values.clone();
-            nested_values.insert(name.clone(), lowered.clone());
-            let body = lower_implementation_value(
-                body,
-                contract,
-                &nested_types,
-                &nested_values,
-                recursion_depth,
-            )?;
-            Ok(with_defined(body, lowered_defined(&lowered)))
-        }
-        SpecExpr::For {
-            index,
-            start,
-            end,
-            accumulator,
-            initial,
-            invariant,
-            body,
-        } => lower_bounded_loop(
-            index,
-            start,
-            end,
-            accumulator,
-            initial,
-            invariant,
-            body,
-            contract,
-            types,
-            values,
-            recursion_depth,
-        ),
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            let condition =
-                lower_implementation_value(condition, contract, types, values, recursion_depth)?;
-            let LoweredImplementation::Scalar {
-                expr: condition_expr,
-                defined: condition_defined,
-            } = condition
-            else {
-                return Err("if condition must be scalar boolean".to_string());
-            };
-            let then_branch =
-                lower_implementation_value(then_branch, contract, types, values, recursion_depth)?;
-            let else_branch =
-                lower_implementation_value(else_branch, contract, types, values, recursion_depth)?;
-            let defined = Expr::And(
-                Box::new(condition_defined),
-                Box::new(Expr::Select {
-                    condition: Box::new(condition_expr.clone()),
-                    then_branch: Box::new(lowered_defined(&then_branch)),
-                    else_branch: Box::new(lowered_defined(&else_branch)),
-                }),
-            );
-            match (then_branch, else_branch) {
-                (
-                    LoweredImplementation::Scalar {
-                        expr: then_expr, ..
-                    },
-                    LoweredImplementation::Scalar {
-                        expr: else_expr, ..
-                    },
-                ) => Ok(LoweredImplementation::Scalar {
-                    expr: Expr::Select {
-                        condition: Box::new(condition_expr),
-                        then_branch: Box::new(then_expr),
-                        else_branch: Box::new(else_expr),
-                    },
-                    defined,
-                }),
-                (
-                    LoweredImplementation::Array {
-                        elements: then_elements,
-                        ..
-                    },
-                    LoweredImplementation::Array {
-                        elements: else_elements,
-                        ..
-                    },
-                ) if then_elements.len() == else_elements.len() => {
-                    Ok(LoweredImplementation::Array {
-                        elements: then_elements
-                            .into_iter()
-                            .zip(else_elements)
-                            .map(|(then_expr, else_expr)| Expr::Select {
-                                condition: Box::new(condition_expr.clone()),
-                                then_branch: Box::new(then_expr),
-                                else_branch: Box::new(else_expr),
-                            })
-                            .collect(),
-                        defined,
-                    })
-                }
-                _ => Err("if branches must have the same type".to_string()),
-            }
-        }
-        SpecExpr::Field(array, field) if field == "length" => {
-            let array =
-                lower_implementation_value(array, contract, types, values, recursion_depth)?;
-            match array {
-                LoweredImplementation::Array { elements, defined } => {
-                    Ok(LoweredImplementation::Scalar {
-                        expr: Expr::Const(elements.len() as u64),
-                        defined,
-                    })
-                }
-                _ => Err("field access is only supported for fixed array length".to_string()),
-            }
-        }
-        SpecExpr::Index(array, index) => {
-            let array =
-                lower_implementation_value(array, contract, types, values, recursion_depth)?;
-            let index =
-                lower_implementation_value(index, contract, types, values, recursion_depth)?;
-            let (
-                LoweredImplementation::Array {
-                    elements,
-                    defined: array_defined,
-                },
-                LoweredImplementation::Scalar {
-                    expr: index_expr,
-                    defined: index_defined,
-                },
-            ) = (array, index)
-            else {
-                return Err(
-                    "indexed reads require a fixed verified array and scalar index".to_string(),
-                );
-            };
-            let in_bounds = Expr::Lt(
-                Box::new(index_expr.clone()),
-                Box::new(Expr::Const(elements.len() as u64)),
-            );
-            Ok(LoweredImplementation::Scalar {
-                expr: Expr::ArrayGet {
-                    elements,
-                    index: Box::new(index_expr),
-                },
-                defined: and_expr(and_expr(array_defined, index_defined), in_bounds),
-            })
-        }
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            let array =
-                lower_implementation_value(array, contract, types, values, recursion_depth)?;
-            let index =
-                lower_implementation_value(index, contract, types, values, recursion_depth)?;
-            let value =
-                lower_implementation_value(value, contract, types, values, recursion_depth)?;
-            let (
-                LoweredImplementation::Array {
-                    elements,
-                    defined: array_defined,
-                },
-                LoweredImplementation::Scalar {
-                    expr: index_expr,
-                    defined: index_defined,
-                },
-                LoweredImplementation::Scalar {
-                    expr: value_expr,
-                    defined: value_defined,
-                },
-            ) = (array, index, value)
-            else {
-                return Err(
-                    "array_update requires a fixed array, scalar index, and scalar value"
-                        .to_string(),
-                );
-            };
-            let in_bounds = Expr::Lt(
-                Box::new(index_expr.clone()),
-                Box::new(Expr::Const(elements.len() as u64)),
-            );
-            Ok(LoweredImplementation::Array {
-                elements: elements
-                    .into_iter()
-                    .enumerate()
-                    .map(|(position, element)| Expr::Select {
-                        condition: Box::new(Expr::Eq(
-                            Box::new(index_expr.clone()),
-                            Box::new(Expr::Const(position as u64)),
-                        )),
-                        then_branch: Box::new(value_expr.clone()),
-                        else_branch: Box::new(element),
-                    })
-                    .collect(),
-                defined: and_expr(
-                    and_expr(array_defined, index_defined),
-                    and_expr(value_defined, in_bounds),
-                ),
-            })
-        }
-        SpecExpr::Binary(op, lhs, rhs) => {
-            let lhs_type = axiom_parser::type_of_expr(lhs, types, None)?;
-            let lhs = lower_implementation_value(lhs, contract, types, values, recursion_depth)?;
-            let rhs = lower_implementation_value(rhs, contract, types, values, recursion_depth)?;
-            match (lhs, rhs) {
-                (
-                    LoweredImplementation::Array {
-                        elements: lhs,
-                        defined: lhs_defined,
-                    },
-                    LoweredImplementation::Array {
-                        elements: rhs,
-                        defined: rhs_defined,
-                    },
-                ) if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && lhs.len() == rhs.len() => {
-                    let comparisons = lhs.into_iter().zip(rhs).map(|(lhs, rhs)| match op {
-                        BinaryOp::Eq => Expr::Eq(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Ne => Expr::Ne(Box::new(lhs), Box::new(rhs)),
-                        _ => unreachable!("array equality was checked above"),
-                    });
-                    let mut comparisons = comparisons;
-                    let first = comparisons
-                        .next()
-                        .ok_or_else(|| "fixed arrays cannot be empty".to_string())?;
-                    let comparison = comparisons.fold(first, |combined, next| {
-                        if *op == BinaryOp::Eq {
-                            and_expr(combined, next)
-                        } else {
-                            or_expr(combined, next)
-                        }
-                    });
-                    Ok(LoweredImplementation::Scalar {
-                        expr: comparison,
-                        defined: and_expr(lhs_defined, rhs_defined),
-                    })
-                }
-                (
-                    LoweredImplementation::Scalar {
-                        expr: lhs,
-                        defined: lhs_defined,
-                    },
-                    LoweredImplementation::Scalar {
-                        expr: rhs,
-                        defined: rhs_defined,
-                    },
-                ) => {
-                    let defined = match op {
-                        BinaryOp::And => and_expr(
-                            lhs_defined,
-                            Expr::Select {
-                                condition: Box::new(lhs.clone()),
-                                then_branch: Box::new(rhs_defined),
-                                else_branch: Box::new(Expr::Const(1)),
-                            },
-                        ),
-                        BinaryOp::Or => and_expr(
-                            lhs_defined,
-                            Expr::Select {
-                                condition: Box::new(lhs.clone()),
-                                then_branch: Box::new(Expr::Const(1)),
-                                else_branch: Box::new(rhs_defined),
-                            },
-                        ),
-                        BinaryOp::SubChecked => and_expr(
-                            and_expr(lhs_defined, rhs_defined),
-                            Expr::Ge(Box::new(lhs.clone()), Box::new(rhs.clone())),
-                        ),
-                        BinaryOp::Div | BinaryOp::Rem if lhs_type == Type::I32 => and_expr(
-                            and_expr(lhs_defined, rhs_defined),
-                            and_expr(
-                                Expr::Ne(Box::new(rhs.clone()), Box::new(Expr::Const(0))),
-                                Expr::Select {
-                                    condition: Box::new(Expr::Eq(
-                                        Box::new(lhs.clone()),
-                                        Box::new(Expr::Const(0x8000_0000)),
-                                    )),
-                                    then_branch: Box::new(Expr::Ne(
-                                        Box::new(rhs.clone()),
-                                        Box::new(Expr::Const(0xffff_ffff)),
-                                    )),
-                                    else_branch: Box::new(Expr::Const(1)),
-                                },
-                            ),
-                        ),
-                        BinaryOp::Div | BinaryOp::Rem => and_expr(
-                            and_expr(lhs_defined, rhs_defined),
-                            Expr::Ne(Box::new(rhs.clone()), Box::new(Expr::Const(0))),
-                        ),
-                        _ => and_expr(lhs_defined, rhs_defined),
-                    };
-                    let binary = match op {
-                        BinaryOp::AddWrap => Expr::Add(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::SubWrap => Expr::Sub(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::SubChecked => Expr::Sub(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::MulWrap => Expr::Mul(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Div if lhs_type == Type::I32 => {
-                            Expr::SDiv(Box::new(lhs), Box::new(rhs))
-                        }
-                        BinaryOp::Rem if lhs_type == Type::I32 => {
-                            Expr::SRem(Box::new(lhs), Box::new(rhs))
-                        }
-                        BinaryOp::Div => Expr::Div(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Rem => Expr::Rem(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Shl => Expr::Shl(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::BitAnd => Expr::BitAnd(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::BitOr => Expr::BitOr(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::BitXor => Expr::BitXor(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Eq => Expr::Eq(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Ne => Expr::Ne(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Lt if lhs_type == Type::I32 => {
-                            Expr::SLt(Box::new(lhs), Box::new(rhs))
-                        }
-                        BinaryOp::Le if lhs_type == Type::I32 => {
-                            Expr::SLe(Box::new(lhs), Box::new(rhs))
-                        }
-                        BinaryOp::Gt if lhs_type == Type::I32 => {
-                            Expr::SGt(Box::new(lhs), Box::new(rhs))
-                        }
-                        BinaryOp::Ge if lhs_type == Type::I32 => {
-                            Expr::SGe(Box::new(lhs), Box::new(rhs))
-                        }
-                        BinaryOp::Lt => Expr::Lt(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Le => Expr::Le(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Gt => Expr::Gt(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::Ge => Expr::Ge(Box::new(lhs), Box::new(rhs)),
-                        BinaryOp::And => Expr::And(Box::new(lhs.clone()), Box::new(rhs)),
-                        BinaryOp::Or => Expr::Or(Box::new(lhs.clone()), Box::new(rhs)),
-                    };
-                    Ok(LoweredImplementation::Scalar {
-                        expr: binary,
-                        defined,
-                    })
-                }
-                _ => Err("binary operators require compatible scalar operands".to_string()),
-            }
-        }
-        SpecExpr::Call(name, arguments) if name == &contract.name => {
-            if recursion_depth >= axiom_parser::MAX_VERIFIED_RECURSION_DEPTH {
-                return Ok(LoweredImplementation::Scalar {
-                    expr: Expr::Const(0),
-                    defined: Expr::Const(0),
-                });
-            }
-            let [argument] = arguments.as_slice() else {
-                return Err("structural recursion requires one argument".to_string());
-            };
-            let LoweredImplementation::Scalar {
-                expr: argument,
-                defined: argument_defined,
-            } = lower_implementation_value(argument, contract, types, values, recursion_depth)?
-            else {
-                return Err("structural recursion requires a scalar measure".to_string());
-            };
-            let param = contract
-                .params
-                .first()
-                .ok_or_else(|| "structural recursion is missing its measure".to_string())?;
-            let function_types = contract
-                .params
-                .iter()
-                .map(|param| (param.name.clone(), param.ty.clone()))
-                .collect::<HashMap<_, _>>();
-            let recursive_values = HashMap::from([(
-                param.name.clone(),
-                LoweredImplementation::Scalar {
-                    expr: argument,
-                    defined: Expr::Const(1),
-                },
-            )]);
-            let implementation = contract
-                .implementation
-                .as_ref()
-                .ok_or_else(|| "recursive fn declaration has no implementation".to_string())?;
-            let recursive = lower_implementation_value(
-                implementation,
-                contract,
-                &function_types,
-                &recursive_values,
-                recursion_depth + 1,
-            )?;
-            Ok(with_defined(recursive, argument_defined))
-        }
-        SpecExpr::Text(_)
-        | SpecExpr::List(_)
-        | SpecExpr::Record { .. }
-        | SpecExpr::Field(_, _)
-        | SpecExpr::Call(_, _) => {
-            Err("fn return expression is outside the scalar boundary".to_string())
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lower_bounded_loop(
-    index: &str,
-    start: &u32,
-    end: &u32,
-    accumulator: &str,
-    initial: &SpecExpr,
-    invariant: &SpecExpr,
-    body: &SpecExpr,
-    contract: &Contract,
-    types: &HashMap<String, Type>,
-    values: &HashMap<String, LoweredImplementation>,
-    recursion_depth: u32,
-) -> Result<LoweredImplementation, String> {
-    let mut current =
-        lower_implementation_value(initial, contract, types, values, recursion_depth)?;
-    let accumulator_type = axiom_parser::type_of_expr(initial, types, None)?;
-    let mut loop_types = types.clone();
-    loop_types.insert(index.to_owned(), Type::U32);
-    loop_types.insert(accumulator.to_owned(), accumulator_type);
-    let mut loop_defined = lowered_defined(&current);
-
-    for iteration in *start..*end {
-        let mut loop_values = values.clone();
-        loop_values.insert(
-            index.to_owned(),
-            LoweredImplementation::Scalar {
-                expr: Expr::Const(u64::from(iteration)),
-                defined: Expr::Const(1),
-            },
-        );
-        loop_values.insert(accumulator.to_owned(), current.clone());
-
-        let invariant_value = lower_implementation_value(
-            invariant,
-            contract,
-            &loop_types,
-            &loop_values,
-            recursion_depth,
-        )?;
-        let LoweredImplementation::Scalar {
-            expr: invariant_expr,
-            defined: invariant_defined,
-        } = invariant_value
-        else {
-            return Err("loop invariant must be boolean".to_string());
-        };
-        loop_defined = and_expr(loop_defined, and_expr(invariant_defined, invariant_expr));
-
-        current =
-            lower_implementation_value(body, contract, &loop_types, &loop_values, recursion_depth)?;
-        loop_defined = and_expr(loop_defined, lowered_defined(&current));
-    }
-
-    let mut final_values = values.clone();
-    final_values.insert(
-        index.to_owned(),
-        LoweredImplementation::Scalar {
-            expr: Expr::Const(u64::from(*end)),
-            defined: Expr::Const(1),
-        },
-    );
-    final_values.insert(accumulator.to_owned(), current.clone());
-    let final_invariant = lower_implementation_value(
-        invariant,
-        contract,
-        &loop_types,
-        &final_values,
-        recursion_depth,
-    )?;
-    let LoweredImplementation::Scalar {
-        expr: final_invariant_expr,
-        defined: final_invariant_defined,
-    } = final_invariant
-    else {
-        return Err("loop invariant must be boolean".to_string());
-    };
-    loop_defined = and_expr(
-        loop_defined,
-        and_expr(final_invariant_defined, final_invariant_expr),
-    );
-    Ok(with_defined(current, loop_defined))
-}
-
-fn lowered_defined(value: &LoweredImplementation) -> Expr {
-    match value {
-        LoweredImplementation::Scalar { defined, .. }
-        | LoweredImplementation::Array { defined, .. } => defined.clone(),
-    }
-}
-
-fn with_defined(value: LoweredImplementation, additional: Expr) -> LoweredImplementation {
-    match value {
-        LoweredImplementation::Scalar { expr, defined } => LoweredImplementation::Scalar {
-            expr,
-            defined: and_expr(additional, defined),
-        },
-        LoweredImplementation::Array { elements, defined } => LoweredImplementation::Array {
-            elements,
-            defined: and_expr(additional, defined),
-        },
-    }
-}
-
-fn and_expr(lhs: Expr, rhs: Expr) -> Expr {
-    match (lhs, rhs) {
-        (Expr::Const(0), _) | (_, Expr::Const(0)) => Expr::Const(0),
-        (Expr::Const(1), rhs) => rhs,
-        (lhs, Expr::Const(1)) => lhs,
-        (lhs, rhs) => Expr::And(Box::new(lhs), Box::new(rhs)),
-    }
-}
-
-fn or_expr(lhs: Expr, rhs: Expr) -> Expr {
-    match (lhs, rhs) {
-        (Expr::Const(1), _) | (_, Expr::Const(1)) => Expr::Const(1),
-        (Expr::Const(0), rhs) => rhs,
-        (lhs, Expr::Const(0)) => lhs,
-        (lhs, rhs) => Expr::Or(Box::new(lhs), Box::new(rhs)),
-    }
-}
-
-#[derive(Clone)]
-enum Value {
-    U32(BV),
-    I32(BV),
-    Bool(Bool),
-    Array(Vec<BV>),
+        .collect::<Vec<_>>();
+    let term = axiom_parser::typed::elaborate_implementation(
+        implementation,
+        &params,
+        &contract.return_type,
+        &contract.name,
+    )?
+    .term
+    .ok_or_else(|| "fn return expression must be scalar".to_string())?;
+    lower::implementation(&term, contract)
 }
 
 /// Proves that `candidate` satisfies every `ensures` clause under `requires`.
@@ -1096,7 +527,6 @@ fn verify_inner(
     let args = symbolic_args(contract)?;
 
     let candidate_ast = expr_to_bv(candidate, &args)?;
-    let empty_locals = HashMap::new();
     let requires = preconditions_to_bool(contract, &args, &candidate_ast)?;
     let candidate_defined = ami_definedness(candidate, &args)?;
     require_defined_when(
@@ -1113,11 +543,14 @@ fn verify_inner(
         return Err("contract must have at least one ensures clause".to_string());
     }
 
-    let ensures_defined = contract
-        .ensures
-        .iter()
-        .map(|clause| spec_definedness(clause, contract, &args, &candidate_ast, &empty_locals))
-        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = contract_inputs(contract, &args, &candidate_ast);
+    let mut ensures_defined = Vec::new();
+    let mut ensures = Vec::new();
+    for clause in &contract.ensures {
+        let checked = symbolic::clause(clause, &inputs, Some(&contract.return_type), "ensures")?;
+        ensures_defined.push(checked.defined);
+        ensures.push(checked.value);
+    }
     let ensures_defined = Bool::and(&ensures_defined.iter().collect::<Vec<_>>());
     require_defined_when(
         contract,
@@ -1129,18 +562,6 @@ fn verify_inner(
         "ensures clause",
     )?;
 
-    let ensures = contract
-        .ensures
-        .iter()
-        .map(
-            |expr| match spec_to_value(expr, contract, &args, &candidate_ast, &empty_locals)? {
-                Value::Bool(value) => Ok(value),
-                Value::U32(_) | Value::I32(_) | Value::Array(_) => {
-                    Err("ensures clause must be boolean".to_string())
-                }
-            },
-        )
-        .collect::<Result<Vec<_>, String>>()?;
     let refs: Vec<&Bool> = ensures.iter().collect();
     let violation = requires & Bool::and(&refs).not();
 
@@ -1183,11 +604,40 @@ struct CallObligation {
 }
 
 struct CallContext {
-    values: HashMap<String, Value>,
+    /// The results of the calls so far, as symbols: name, return type, word.
+    symbols: Vec<(String, Type, BV)>,
     constraints: Vec<Bool>,
     obligations: Vec<CallObligation>,
     next_id: usize,
     source_span: Option<Span>,
+    /// Definedness of the arguments of the calls in the clause being prepared.
+    argument_defined: Vec<Bool>,
+}
+
+/// The contract's inputs: its parameters, and `result` as the candidate's word.
+pub(crate) fn contract_inputs(contract: &Contract, args: &[BV], result: &BV) -> symbolic::Inputs {
+    symbolic::Inputs::new(
+        contract
+            .params
+            .iter()
+            .map(|param| (param.name.clone(), param.ty.clone()))
+            .collect(),
+        args.to_vec(),
+        result.clone(),
+    )
+}
+
+/// The contract's inputs, with the results of the calls made so far.
+fn calls_inputs(
+    contract: &Contract,
+    args: &[BV],
+    result: &BV,
+    calls: &CallContext,
+) -> symbolic::Inputs {
+    calls.symbols.iter().fold(
+        contract_inputs(contract, args, result),
+        |inputs, (name, ty, word)| inputs.with_symbol(name.clone(), ty.clone(), word.clone()),
+    )
 }
 
 /// Verifies a caller against callee summaries without expanding callee bodies.
@@ -1223,48 +673,38 @@ fn verify_compositional_inner(
     }
     let args = symbolic_args(contract)?;
     let result = expr_to_bv(candidate, &args)?;
-    let empty_locals = HashMap::new();
     let true_path = Bool::from_bool(true);
-    for clause in &contract.requires {
-        let defined = spec_definedness(clause, contract, &args, &result, &empty_locals)?;
-        require_defined_when(
-            contract,
-            &args,
-            &true_path,
-            &defined,
-            &[],
-            metrics,
-            "requires clause",
-        )?;
-    }
     let mut calls = CallContext {
-        values: HashMap::new(),
+        symbols: Vec::new(),
         constraints: Vec::new(),
         obligations: Vec::new(),
         next_id: 0,
         source_span: None,
+        argument_defined: Vec::new(),
     };
 
     let mut requires_values = Vec::new();
     for (index, clause) in contract.requires.iter().enumerate() {
         calls.source_span = contract.requires_spans.get(index).copied();
+        calls.argument_defined.clear();
         let prepared = prepare_calls(
-            clause,
+            clause, contract, &args, &result, &true_path, callees, &mut calls, None,
+        )?;
+        let inputs = calls_inputs(contract, &args, &result, &calls);
+        let checked = symbolic::clause(&prepared, &inputs, None, "requires")?;
+        // The clause is defined when its own parts and its calls' arguments are.
+        let mut defined = vec![checked.defined];
+        defined.append(&mut calls.argument_defined);
+        require_defined_when(
             contract,
             &args,
-            &result,
-            &empty_locals,
             &true_path,
-            callees,
-            &mut calls,
+            &Bool::and(&defined.iter().collect::<Vec<_>>()),
+            &[],
+            metrics,
+            "requires clause",
         )?;
-        let locals = merged_call_values(&empty_locals, &calls.values);
-        match spec_to_value(&prepared, contract, &args, &result, &locals)? {
-            Value::Bool(value) => requires_values.push(value),
-            Value::U32(_) | Value::I32(_) | Value::Array(_) => {
-                return Err("requires clause must be boolean".to_string());
-            }
-        }
+        requires_values.push(checked.value);
     }
     let requires_refs: Vec<&Bool> = requires_values.iter().collect();
     let requires = Bool::and(&requires_refs);
@@ -1303,28 +743,23 @@ fn verify_compositional_inner(
             contract,
             &args,
             &result,
-            &empty_locals,
             &true_path,
             callees,
             &mut calls,
+            Some(&contract.return_type),
         )?;
-        let locals = merged_call_values(&empty_locals, &calls.values);
-        let defined = spec_definedness(&prepared, contract, &args, &result, &locals)?;
+        let inputs = calls_inputs(contract, &args, &result, &calls);
+        let checked = symbolic::clause(&prepared, &inputs, Some(&contract.return_type), "ensures")?;
         require_defined_when(
             contract,
             &args,
             &requires,
-            &defined,
+            &checked.defined,
             &calls.constraints,
             metrics,
             "ensures clause",
         )?;
-        match spec_to_value(&prepared, contract, &args, &result, &locals)? {
-            Value::Bool(value) => ensures_values.push(value),
-            Value::U32(_) | Value::I32(_) | Value::Array(_) => {
-                return Err("ensures clause must be boolean".to_string());
-            }
-        }
+        ensures_values.push(checked.value);
     }
     let ensures_refs: Vec<&Bool> = ensures_values.iter().collect();
     let ensures = Bool::and(&ensures_refs);
@@ -1394,25 +829,16 @@ fn model_inputs(solver: &Solver, args: &[BV]) -> Result<Vec<u64>, String> {
         .collect()
 }
 
-fn merged_call_values(
-    locals: &HashMap<String, Value>,
-    calls: &HashMap<String, Value>,
-) -> HashMap<String, Value> {
-    let mut merged = locals.clone();
-    merged.extend(calls.clone());
-    merged
-}
-
 #[allow(clippy::too_many_arguments)]
 fn prepare_calls(
     expr: &SpecExpr,
     contract: &Contract,
     args: &[BV],
     result: &BV,
-    locals: &HashMap<String, Value>,
     path: &Bool,
     callees: &HashMap<String, Contract>,
     calls: &mut CallContext,
+    result_type: Option<&Type>,
 ) -> Result<SpecExpr, String> {
     match expr {
         SpecExpr::Call(name, call_args) => {
@@ -1433,17 +859,26 @@ fn prepare_calls(
             }
             let prepared_args = call_args
                 .iter()
-                .map(|arg| prepare_calls(arg, contract, args, result, locals, path, callees, calls))
+                .map(|arg| {
+                    prepare_calls(
+                        arg,
+                        contract,
+                        args,
+                        result,
+                        path,
+                        callees,
+                        calls,
+                        result_type,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            let merged = merged_call_values(locals, &calls.values);
-            let arg_values = prepared_args
-                .iter()
-                .map(|arg| spec_to_value(arg, contract, args, result, &merged))
-                .collect::<Result<Vec<_>, _>>()?;
-            let callee_args = arg_values
-                .iter()
-                .map(value_as_bv)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut callee_args = Vec::with_capacity(prepared_args.len());
+            for arg in &prepared_args {
+                let inputs = calls_inputs(contract, args, result, calls);
+                let evaluated = symbolic::value(arg, &inputs, result_type)?;
+                calls.argument_defined.push(evaluated.defined);
+                callee_args.push(symbolic::as_word(&evaluated.value)?);
+            }
             let call_result = BV::new_const(format!("__axiom_call_{}", calls.next_id), bits());
             calls.next_id += 1;
             let callee_requires = preconditions_to_bool(callee, &callee_args, &call_result)?;
@@ -1457,38 +892,51 @@ fn prepare_calls(
                 violation: Bool::and(&[path, &callee_requires.not()]),
                 span: calls.source_span,
             });
+            if !matches!(callee.return_type, Type::Bool | Type::I32 | Type::U32) {
+                return Err(format!("callee {name} has a non-scalar return type"));
+            }
             let symbol = format!("__axiom_call_value_{}", calls.next_id);
-            let value = match callee.return_type {
-                Type::Bool => Value::Bool(call_result.ne(BV::from_u64(0, bits()))),
-                Type::I32 => Value::I32(call_result),
-                Type::U32 => Value::U32(call_result),
-                _ => return Err(format!("callee {name} has a non-scalar return type")),
-            };
-            calls.values.insert(symbol.clone(), value);
+            calls
+                .symbols
+                .push((symbol.clone(), callee.return_type.clone(), call_result));
             Ok(SpecExpr::Ident(symbol))
         }
         SpecExpr::Let(name, value, body) => Ok(SpecExpr::Let(
             name.clone(),
             Box::new(prepare_calls(
-                value, contract, args, result, locals, path, callees, calls,
+                value,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
             Box::new(prepare_calls(
-                body, contract, args, result, locals, path, callees, calls,
+                body,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
         )),
         SpecExpr::If(condition, then_branch, else_branch) => {
             let prepared_condition = prepare_calls(
-                condition, contract, args, result, locals, path, callees, calls,
+                condition,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?;
-            let merged = merged_call_values(locals, &calls.values);
-            let condition_value =
-                spec_to_value(&prepared_condition, contract, args, result, &merged)?;
-            let condition = match condition_value {
-                Value::Bool(value) => value,
-                Value::U32(_) | Value::I32(_) | Value::Array(_) => {
-                    return Err("if condition must be boolean".to_string());
-                }
-            };
+            let inputs = calls_inputs(contract, args, result, calls);
+            let condition = symbolic::condition(&prepared_condition, &inputs, result_type)?.value;
             let then_path = Bool::and(&[path, &condition]);
             let else_path = Bool::and(&[path, &condition.not()]);
             Ok(SpecExpr::If(
@@ -1498,37 +946,60 @@ fn prepare_calls(
                     contract,
                     args,
                     result,
-                    locals,
                     &then_path,
                     callees,
                     calls,
+                    result_type,
                 )?),
                 Box::new(prepare_calls(
                     else_branch,
                     contract,
                     args,
                     result,
-                    locals,
                     &else_path,
                     callees,
                     calls,
+                    result_type,
                 )?),
             ))
         }
         SpecExpr::Binary(op, lhs, rhs) => Ok(SpecExpr::Binary(
             op.clone(),
             Box::new(prepare_calls(
-                lhs, contract, args, result, locals, path, callees, calls,
+                lhs,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
             Box::new(prepare_calls(
-                rhs, contract, args, result, locals, path, callees, calls,
+                rhs,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
         )),
         SpecExpr::List(values) => Ok(SpecExpr::List(
             values
                 .iter()
                 .map(|value| {
-                    prepare_calls(value, contract, args, result, locals, path, callees, calls)
+                    prepare_calls(
+                        value,
+                        contract,
+                        args,
+                        result,
+                        path,
+                        callees,
+                        calls,
+                        result_type,
+                    )
                 })
                 .collect::<Result<_, _>>()?,
         )),
@@ -1539,34 +1010,85 @@ fn prepare_calls(
                 .map(|(field, value)| {
                     Ok((
                         field.clone(),
-                        prepare_calls(value, contract, args, result, locals, path, callees, calls)?,
+                        prepare_calls(
+                            value,
+                            contract,
+                            args,
+                            result,
+                            path,
+                            callees,
+                            calls,
+                            result_type,
+                        )?,
                     ))
                 })
                 .collect::<Result<_, String>>()?,
         }),
         SpecExpr::Field(value, field) => Ok(SpecExpr::Field(
             Box::new(prepare_calls(
-                value, contract, args, result, locals, path, callees, calls,
+                value,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
             field.clone(),
         )),
         SpecExpr::Index(array, index) => Ok(SpecExpr::Index(
             Box::new(prepare_calls(
-                array, contract, args, result, locals, path, callees, calls,
+                array,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
             Box::new(prepare_calls(
-                index, contract, args, result, locals, path, callees, calls,
+                index,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
         )),
         SpecExpr::ArrayUpdate(array, index, value) => Ok(SpecExpr::ArrayUpdate(
             Box::new(prepare_calls(
-                array, contract, args, result, locals, path, callees, calls,
+                array,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
             Box::new(prepare_calls(
-                index, contract, args, result, locals, path, callees, calls,
+                index,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
             Box::new(prepare_calls(
-                value, contract, args, result, locals, path, callees, calls,
+                value,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
             )?),
         )),
         SpecExpr::For { .. } => {
@@ -1575,14 +1097,6 @@ fn prepare_calls(
         SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => {
             Ok(expr.clone())
         }
-    }
-}
-
-fn value_as_bv(value: &Value) -> Result<BV, String> {
-    match value {
-        Value::U32(value) | Value::I32(value) => Ok(value.clone()),
-        Value::Bool(value) => Ok(value.ite(&BV::from_u64(1, bits()), &BV::from_u64(0, bits()))),
-        Value::Array(_) => Err("compositional calls cannot pass fixed arrays yet".to_string()),
     }
 }
 
@@ -1620,24 +1134,13 @@ fn constrain_bool_parameters(solver: &Solver, contract: &Contract, args: &[BV]) 
 }
 
 fn preconditions_to_bool(contract: &Contract, args: &[BV], result: &BV) -> Result<Bool, String> {
-    if contract.requires.is_empty() {
-        return Ok(Bool::from_bool(true));
-    }
-
-    let empty_locals = HashMap::new();
-    let clauses = contract
+    let inputs = contract_inputs(contract, args, result);
+    let values = contract
         .requires
         .iter()
-        .map(
-            |expr| match spec_to_value(expr, contract, args, result, &empty_locals)? {
-                Value::Bool(value) => Ok(value),
-                Value::U32(_) | Value::I32(_) | Value::Array(_) => {
-                    Err("requires clause must be boolean".to_string())
-                }
-            },
-        )
-        .collect::<Result<Vec<_>, String>>()?;
-    let refs: Vec<&Bool> = clauses.iter().collect();
+        .map(|clause| symbolic::clause(clause, &inputs, None, "requires").map(|c| c.value))
+        .collect::<Result<Vec<_>, _>>()?;
+    let refs: Vec<&Bool> = values.iter().collect();
     Ok(Bool::and(&refs))
 }
 
@@ -1645,21 +1148,16 @@ fn ensures_to_bool(contract: &Contract, args: &[BV], result: &BV) -> Result<Bool
     if contract.ensures.is_empty() {
         return Err("contract must have at least one ensures clause".to_string());
     }
-
-    let empty_locals = HashMap::new();
-    let clauses = contract
+    let inputs = contract_inputs(contract, args, result);
+    let values = contract
         .ensures
         .iter()
-        .map(
-            |expr| match spec_to_value(expr, contract, args, result, &empty_locals)? {
-                Value::Bool(value) => Ok(value),
-                Value::U32(_) | Value::I32(_) | Value::Array(_) => {
-                    Err("ensures clause must be boolean".to_string())
-                }
-            },
-        )
-        .collect::<Result<Vec<_>, String>>()?;
-    let refs: Vec<&Bool> = clauses.iter().collect();
+        .map(|clause| {
+            symbolic::clause(clause, &inputs, Some(&contract.return_type), "ensures")
+                .map(|c| c.value)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let refs: Vec<&Bool> = values.iter().collect();
     Ok(Bool::and(&refs))
 }
 
@@ -1770,146 +1268,8 @@ fn require_defined_when(
     }
 }
 
-fn spec_definedness(
-    expr: &SpecExpr,
-    contract: &Contract,
-    args: &[BV],
-    result: &BV,
-    locals: &HashMap<String, Value>,
-) -> Result<Bool, String> {
-    let and = |values: Vec<Bool>| Bool::and(&values.iter().collect::<Vec<_>>());
-    match expr {
-        SpecExpr::Index(array, index_expr) => {
-            let array_value = spec_to_value(array, contract, args, result, locals)?;
-            let Value::Array(elements) = array_value else {
-                return Err("indexed reads require a fixed verified array".to_string());
-            };
-            let index_value = spec_to_value(index_expr, contract, args, result, locals)?;
-            let index = match index_value {
-                Value::U32(index) | Value::I32(index) => index,
-                _ => return Err("array index must be u32 or i32".to_string()),
-            };
-            Ok(and(vec![
-                spec_definedness(array, contract, args, result, locals)?,
-                spec_definedness(index_expr, contract, args, result, locals)?,
-                index.bvult(BV::from_u64(elements.len() as u64, bits())),
-            ]))
-        }
-        SpecExpr::ArrayUpdate(array, index_expr, value) => {
-            let array_value = spec_to_value(array, contract, args, result, locals)?;
-            let Value::Array(elements) = array_value else {
-                return Err("array_update requires a fixed verified array".to_string());
-            };
-            let index_value = spec_to_value(index_expr, contract, args, result, locals)?;
-            let index = match index_value {
-                Value::U32(index) | Value::I32(index) => index,
-                _ => return Err("array index must be u32 or i32".to_string()),
-            };
-            Ok(and(vec![
-                spec_definedness(array, contract, args, result, locals)?,
-                spec_definedness(index_expr, contract, args, result, locals)?,
-                spec_definedness(value, contract, args, result, locals)?,
-                index.bvult(BV::from_u64(elements.len() as u64, bits())),
-            ]))
-        }
-        SpecExpr::Let(name, value, body) => {
-            let value_result = spec_to_value(value, contract, args, result, locals)?;
-            let mut nested = locals.clone();
-            nested.insert(name.clone(), value_result);
-            Ok(and(vec![
-                spec_definedness(value, contract, args, result, locals)?,
-                spec_definedness(body, contract, args, result, &nested)?,
-            ]))
-        }
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            let condition_value = match spec_to_value(condition, contract, args, result, locals)? {
-                Value::Bool(condition) => condition,
-                _ => return Err("if condition must be boolean".to_string()),
-            };
-            let then_defined = spec_definedness(then_branch, contract, args, result, locals)?;
-            let else_defined = spec_definedness(else_branch, contract, args, result, locals)?;
-            Ok(and(vec![
-                spec_definedness(condition, contract, args, result, locals)?,
-                condition_value.ite(&then_defined, &else_defined),
-            ]))
-        }
-        SpecExpr::Binary(BinaryOp::And, lhs, rhs) => {
-            let Value::Bool(lhs_value) = spec_to_value(lhs, contract, args, result, locals)? else {
-                return Err("logical conjunction requires boolean operands".to_string());
-            };
-            let rhs_defined = spec_definedness(rhs, contract, args, result, locals)?;
-            Ok(and(vec![
-                spec_definedness(lhs, contract, args, result, locals)?,
-                Bool::or(&[&lhs_value.not(), &rhs_defined]),
-            ]))
-        }
-        SpecExpr::Binary(BinaryOp::Or, lhs, rhs) => {
-            let Value::Bool(lhs_value) = spec_to_value(lhs, contract, args, result, locals)? else {
-                return Err("logical disjunction requires boolean operands".to_string());
-            };
-            let rhs_defined = spec_definedness(rhs, contract, args, result, locals)?;
-            Ok(and(vec![
-                spec_definedness(lhs, contract, args, result, locals)?,
-                Bool::or(&[&lhs_value, &rhs_defined]),
-            ]))
-        }
-        SpecExpr::Binary(BinaryOp::SubChecked, lhs, rhs) => {
-            let (Value::U32(left), Value::U32(right)) = (
-                spec_to_value(lhs, contract, args, result, locals)?,
-                spec_to_value(rhs, contract, args, result, locals)?,
-            ) else {
-                return Err("checked subtraction is only supported for u32".to_string());
-            };
-            Ok(and(vec![
-                spec_definedness(lhs, contract, args, result, locals)?,
-                spec_definedness(rhs, contract, args, result, locals)?,
-                left.bvuge(&right),
-            ]))
-        }
-        SpecExpr::Binary(BinaryOp::Div | BinaryOp::Rem, lhs, rhs) => {
-            let dividend = spec_to_value(lhs, contract, args, result, locals)?;
-            let divisor = spec_to_value(rhs, contract, args, result, locals)?;
-            let mut facts = vec![
-                spec_definedness(lhs, contract, args, result, locals)?,
-                spec_definedness(rhs, contract, args, result, locals)?,
-            ];
-            match (dividend, divisor) {
-                (Value::U32(_), Value::U32(divisor)) => {
-                    facts.push(divisor.eq(BV::from_u64(0, bits())).not());
-                }
-                (Value::I32(dividend), Value::I32(divisor) | Value::U32(divisor))
-                | (Value::U32(dividend), Value::I32(divisor)) => {
-                    facts.push(divisor.eq(BV::from_u64(0, bits())).not());
-                    facts.push(signed_overflow(&dividend, &divisor).not());
-                }
-                _ => return Err("division needs two u32 or two i32 values".to_string()),
-            }
-            Ok(and(facts))
-        }
-        SpecExpr::Binary(_, lhs, rhs) => Ok(and(vec![
-            spec_definedness(lhs, contract, args, result, locals)?,
-            spec_definedness(rhs, contract, args, result, locals)?,
-        ])),
-        SpecExpr::Call(_, values) | SpecExpr::List(values) => Ok(and(values
-            .iter()
-            .map(|value| spec_definedness(value, contract, args, result, locals))
-            .collect::<Result<Vec<_>, _>>()?)),
-        SpecExpr::Record { fields, .. } => Ok(and(fields
-            .iter()
-            .map(|(_, value)| spec_definedness(value, contract, args, result, locals))
-            .collect::<Result<Vec<_>, _>>()?)),
-        SpecExpr::Field(value, _) => spec_definedness(value, contract, args, result, locals),
-        SpecExpr::For { .. } => {
-            Err("bounded loops are only allowed in fn implementation expressions".to_string())
-        }
-        SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => {
-            Ok(Bool::from_bool(true))
-        }
-    }
-}
-
 /// `i32::MIN / -1` does not fit in i32 (and traps in WebAssembly).
-fn signed_overflow(dividend: &BV, divisor: &BV) -> Bool {
+pub(crate) fn signed_overflow(dividend: &BV, divisor: &BV) -> Bool {
     Bool::and(&[
         &dividend.eq(BV::from_u64(1 << (bits() - 1), bits())),
         &divisor.eq(BV::from_u64(mask(), bits())),
@@ -2005,286 +1365,6 @@ fn ami_definedness(expr: &Expr, args: &[BV]) -> Result<Bool, String> {
             ami_definedness(lhs, args)?,
             ami_definedness(rhs, args)?,
         ])),
-    }
-}
-
-fn spec_to_value(
-    expr: &SpecExpr,
-    contract: &Contract,
-    args: &[BV],
-    result: &BV,
-    locals: &HashMap<String, Value>,
-) -> Result<Value, String> {
-    match expr {
-        SpecExpr::Ident(name) if name == "result" => {
-            if contract.return_type == Type::Bool {
-                Ok(Value::Bool(result.ne(BV::from_u64(0, bits()))))
-            } else if contract.return_type == Type::I32 {
-                Ok(Value::I32(result.clone()))
-            } else {
-                Ok(Value::U32(result.clone()))
-            }
-        }
-        SpecExpr::Ident(name) if locals.contains_key(name) => Ok(locals[name].clone()),
-        SpecExpr::Ident(name) => {
-            let index = contract
-                .params
-                .iter()
-                .position(|param| param.name == *name)
-                .ok_or_else(|| format!("unknown identifier: {name}"))?;
-            let (offsets, _) = axiom_parser::verified_abi_layout(&contract.params)?;
-            let offset = offsets[index];
-            match contract.params[index].ty {
-                Type::Bool => Ok(Value::Bool(args[offset].ne(BV::from_u64(0, bits())))),
-                Type::I32 => Ok(Value::I32(args[offset].clone())),
-                Type::FixedArray(_, length) => {
-                    Ok(Value::Array(args[offset..offset + length].to_vec()))
-                }
-                _ => Ok(Value::U32(args[offset].clone())),
-            }
-        }
-        SpecExpr::Number(value) => Ok(Value::U32(BV::from_u64(literal(*value)?, bits()))),
-        SpecExpr::Bool(value) => Ok(Value::Bool(Bool::from_bool(*value))),
-        SpecExpr::Field(value, field) => {
-            match spec_to_value(value, contract, args, result, locals)? {
-                Value::Array(elements) if field == "length" => {
-                    Ok(Value::U32(BV::from_u64(elements.len() as u64, bits())))
-                }
-                _ => Err("field access is only supported for fixed array length".to_string()),
-            }
-        }
-        SpecExpr::Index(array, index) => {
-            let array = spec_to_value(array, contract, args, result, locals)?;
-            let index = match spec_to_value(index, contract, args, result, locals)? {
-                Value::U32(index) | Value::I32(index) => index,
-                _ => return Err("array index must be u32 or i32".to_string()),
-            };
-            let Value::Array(elements) = array else {
-                return Err("indexed reads require a fixed verified array".to_string());
-            };
-            let mut selected = BV::from_u64(0, bits());
-            for (position, element) in elements.iter().enumerate().rev() {
-                let matches = index.eq(BV::from_u64(position as u64, bits()));
-                selected = matches.ite(element, &selected);
-            }
-            Ok(Value::U32(selected))
-        }
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            let array = spec_to_value(array, contract, args, result, locals)?;
-            let index = match spec_to_value(index, contract, args, result, locals)? {
-                Value::U32(index) | Value::I32(index) => index,
-                _ => return Err("array index must be u32 or i32".to_string()),
-            };
-            let value = match spec_to_value(value, contract, args, result, locals)? {
-                Value::U32(value) => value,
-                _ => return Err("array update value must be u32".to_string()),
-            };
-            let Value::Array(elements) = array else {
-                return Err("array_update requires a fixed verified array".to_string());
-            };
-            Ok(Value::Array(
-                elements
-                    .iter()
-                    .enumerate()
-                    .map(|(position, element)| {
-                        index
-                            .eq(BV::from_u64(position as u64, bits()))
-                            .ite(&value, element)
-                    })
-                    .collect(),
-            ))
-        }
-        SpecExpr::Text(_) | SpecExpr::List(_) | SpecExpr::Record { .. } => {
-            Err("non-scalar expressions cannot be verified as contracts".to_string())
-        }
-        SpecExpr::Let(name, value, body) => {
-            let value = spec_to_value(value, contract, args, result, locals)?;
-            let mut nested = locals.clone();
-            nested.insert(name.clone(), value);
-            spec_to_value(body, contract, args, result, &nested)
-        }
-        SpecExpr::For { .. } => {
-            Err("bounded loops are only allowed in fn implementation expressions".to_string())
-        }
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            let condition = match spec_to_value(condition, contract, args, result, locals)? {
-                Value::Bool(value) => value,
-                Value::U32(_) | Value::I32(_) | Value::Array(_) => {
-                    return Err("if condition must be boolean".to_string());
-                }
-            };
-            let then_branch = spec_to_value(then_branch, contract, args, result, locals)?;
-            let else_branch = spec_to_value(else_branch, contract, args, result, locals)?;
-            match (then_branch, else_branch) {
-                (Value::U32(then_branch), Value::U32(else_branch)) => {
-                    Ok(Value::U32(condition.ite(&then_branch, &else_branch)))
-                }
-                (Value::Bool(then_branch), Value::Bool(else_branch)) => {
-                    Ok(Value::Bool(condition.ite(&then_branch, &else_branch)))
-                }
-                (Value::I32(then_branch), Value::I32(else_branch) | Value::U32(else_branch))
-                | (Value::U32(then_branch), Value::I32(else_branch)) => {
-                    Ok(Value::I32(condition.ite(&then_branch, &else_branch)))
-                }
-                (Value::Array(then_branch), Value::Array(else_branch))
-                    if then_branch.len() == else_branch.len() =>
-                {
-                    Ok(Value::Array(
-                        then_branch
-                            .iter()
-                            .zip(&else_branch)
-                            .map(|(then_value, else_value)| condition.ite(then_value, else_value))
-                            .collect(),
-                    ))
-                }
-                _ => Err("if branches must have the same type".to_string()),
-            }
-        }
-        SpecExpr::Call(name, _) => Err(format!(
-            "unresolved contract call: {name}; link the project before verification"
-        )),
-        SpecExpr::Binary(op, lhs, rhs) => {
-            let lhs = spec_to_value(lhs, contract, args, result, locals)?;
-            let rhs = spec_to_value(rhs, contract, args, result, locals)?;
-            match (op, lhs, rhs) {
-                (BinaryOp::AddWrap, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(&lhs + &rhs))
-                }
-                (BinaryOp::AddWrap, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::AddWrap, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::AddWrap, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::I32(&lhs + &rhs))
-                }
-                (BinaryOp::SubWrap, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(&lhs - &rhs))
-                }
-                (BinaryOp::SubWrap, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::SubWrap, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::SubWrap, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::I32(&lhs - &rhs))
-                }
-                (BinaryOp::MulWrap, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(&lhs * &rhs))
-                }
-                (BinaryOp::Div, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(lhs.bvudiv(&rhs)))
-                }
-                (BinaryOp::Rem, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(lhs.bvurem(&rhs)))
-                }
-                (BinaryOp::Div, Value::I32(lhs), Value::I32(rhs) | Value::U32(rhs))
-                | (BinaryOp::Div, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::I32(lhs.bvsdiv(&rhs)))
-                }
-                (BinaryOp::Rem, Value::I32(lhs), Value::I32(rhs) | Value::U32(rhs))
-                | (BinaryOp::Rem, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::I32(lhs.bvsrem(&rhs)))
-                }
-                (BinaryOp::SubChecked, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(&lhs - &rhs))
-                }
-                (BinaryOp::MulWrap, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::MulWrap, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::MulWrap, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::I32(&lhs * &rhs))
-                }
-                (BinaryOp::Shl, Value::U32(lhs), Value::U32(rhs)) => Ok(Value::U32(
-                    lhs.bvshl(rhs.bvand(BV::from_u64(u64::from(bits() - 1), bits()))),
-                )),
-                (BinaryOp::Shl, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::Shl, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::Shl, Value::U32(lhs), Value::I32(rhs)) => Ok(Value::I32(
-                    lhs.bvshl(rhs.bvand(BV::from_u64(u64::from(bits() - 1), bits()))),
-                )),
-                (BinaryOp::BitAnd, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(lhs.bvand(rhs)))
-                }
-                (BinaryOp::BitAnd, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::BitAnd, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::BitAnd, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::I32(lhs.bvand(rhs)))
-                }
-                (BinaryOp::BitOr, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(lhs.bvor(rhs)))
-                }
-                (BinaryOp::BitOr, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::BitOr, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::BitOr, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::I32(lhs.bvor(rhs)))
-                }
-                (BinaryOp::BitXor, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::U32(lhs.bvxor(rhs)))
-                }
-                (BinaryOp::BitXor, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::BitXor, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::BitXor, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::I32(lhs.bvxor(rhs)))
-                }
-                (BinaryOp::Eq, Value::U32(lhs), Value::U32(rhs)) => Ok(Value::Bool(lhs.eq(rhs))),
-                (BinaryOp::Ne, Value::U32(lhs), Value::U32(rhs)) => Ok(Value::Bool(lhs.ne(rhs))),
-                (BinaryOp::Eq, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::Eq, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::Eq, Value::U32(lhs), Value::I32(rhs)) => Ok(Value::Bool(lhs.eq(rhs))),
-                (BinaryOp::Ne, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::Ne, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::Ne, Value::U32(lhs), Value::I32(rhs)) => Ok(Value::Bool(lhs.ne(rhs))),
-                (BinaryOp::Eq, Value::Bool(lhs), Value::Bool(rhs)) => Ok(Value::Bool(lhs.eq(rhs))),
-                (BinaryOp::Ne, Value::Bool(lhs), Value::Bool(rhs)) => Ok(Value::Bool(lhs.ne(rhs))),
-                (BinaryOp::Eq, Value::Array(lhs), Value::Array(rhs)) if lhs.len() == rhs.len() => {
-                    let equalities = lhs
-                        .iter()
-                        .zip(&rhs)
-                        .map(|(lhs, rhs)| lhs.eq(rhs))
-                        .collect::<Vec<_>>();
-                    let refs = equalities.iter().collect::<Vec<_>>();
-                    Ok(Value::Bool(Bool::and(&refs)))
-                }
-                (BinaryOp::Ne, Value::Array(lhs), Value::Array(rhs)) if lhs.len() == rhs.len() => {
-                    let equalities = lhs
-                        .iter()
-                        .zip(&rhs)
-                        .map(|(lhs, rhs)| lhs.eq(rhs))
-                        .collect::<Vec<_>>();
-                    let refs = equalities.iter().collect::<Vec<_>>();
-                    Ok(Value::Bool(Bool::and(&refs).not()))
-                }
-                (BinaryOp::Lt, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::Bool(lhs.bvult(&rhs)))
-                }
-                (BinaryOp::Le, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::Bool(lhs.bvule(&rhs)))
-                }
-                (BinaryOp::Gt, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::Bool(lhs.bvugt(&rhs)))
-                }
-                (BinaryOp::Ge, Value::U32(lhs), Value::U32(rhs)) => {
-                    Ok(Value::Bool(lhs.bvuge(&rhs)))
-                }
-                (BinaryOp::Lt, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::Lt, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::Lt, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::Bool(lhs.bvslt(&rhs)))
-                }
-                (BinaryOp::Le, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::Le, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::Le, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::Bool(lhs.bvsle(&rhs)))
-                }
-                (BinaryOp::Gt, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::Gt, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::Gt, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::Bool(lhs.bvsgt(&rhs)))
-                }
-                (BinaryOp::Ge, Value::I32(lhs), Value::I32(rhs))
-                | (BinaryOp::Ge, Value::I32(lhs), Value::U32(rhs))
-                | (BinaryOp::Ge, Value::U32(lhs), Value::I32(rhs)) => {
-                    Ok(Value::Bool(lhs.bvsge(&rhs)))
-                }
-                (BinaryOp::And, Value::Bool(lhs), Value::Bool(rhs)) => Ok(Value::Bool(&lhs & &rhs)),
-                (BinaryOp::Or, Value::Bool(lhs), Value::Bool(rhs)) => Ok(Value::Bool(&lhs | &rhs)),
-                _ => Err(format!("operator {:?} has incompatible operands", op)),
-            }
-        }
     }
 }
 
@@ -2662,6 +1742,33 @@ mod tests {
             reference::eval_spec(update, &contract, &args, 99).unwrap(),
             reference::Value::Bool(true)
         );
+    }
+
+    #[test]
+    fn literal_left_operations_on_i32_are_signed() {
+        let compare = parse(
+            "fn lit_lt(x: i32) -> u32 { \
+             return if 5 < x { 1 } else { 0 }; \
+             ensures result == if 5 < x { 1 } else { 0 }; }",
+        )
+        .unwrap();
+        let candidate = implementation_to_ami(&compare).unwrap();
+        assert_eq!(candidate.try_eval(&[u32::MAX]).unwrap(), 0);
+        assert_eq!(verify(&compare, &candidate).unwrap(), ProofResult::Verified);
+
+        let divide = parse(
+            "fn lit_div(x: i32) -> i32 { \
+             requires x < 0; \
+             return 10 / x; \
+             ensures result == 10 / x; }",
+        )
+        .unwrap();
+        let candidate = implementation_to_ami(&divide).unwrap();
+        assert_eq!(
+            candidate.try_eval(&[(-2i32) as u32]).unwrap(),
+            (-5i32) as u32
+        );
+        assert_eq!(verify(&divide, &candidate).unwrap(), ProofResult::Verified);
     }
 
     #[test]

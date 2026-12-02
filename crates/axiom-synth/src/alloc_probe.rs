@@ -119,26 +119,14 @@ fn candidate_sample_checks_allocate_nothing() {
     let mut total = 0;
     for case in cases() {
         let contract = parse(case.source).unwrap_or_else(|error| panic!("{}: {error}", case.name));
-        let (offsets, _) = axiom_parser::verified_abi_layout(&contract.params).unwrap();
+        let clauses = Clauses::new(&contract).unwrap();
         let mut allocations = 0;
         for args in &case.samples {
             allocations += allocations_during(|| {
-                std::hint::black_box(sample_matches(
-                    &contract,
-                    &case.candidate,
-                    args,
-                    None,
-                    Some(&offsets),
-                ));
+                std::hint::black_box(sample_matches(&clauses, &case.candidate, args, None));
             });
             allocations += allocations_during(|| {
-                std::hint::black_box(sample_matches(
-                    &contract,
-                    &case.candidate,
-                    args,
-                    Some(true),
-                    Some(&offsets),
-                ));
+                std::hint::black_box(sample_matches(&clauses, &case.candidate, args, Some(true)));
             });
         }
         report.push(format!("{}: {allocations}", case.name));
@@ -163,16 +151,16 @@ fn nested_lets_past_the_inline_depth_bind_like_the_inline_ones() {
     }
     source.push_str(&format!("result == {previous}; }}"));
     let contract = parse(&source).unwrap();
-    let (offsets, _) = axiom_parser::verified_abi_layout(&contract.params).unwrap();
+    let clauses = Clauses::new(&contract).unwrap();
     let twelve = Expr::Add(Box::new(Expr::Arg(0)), Box::new(Expr::Const(12)));
     let eleven = Expr::Add(Box::new(Expr::Arg(0)), Box::new(Expr::Const(11)));
     for value in [0, 5, u32::MAX - 12] {
         assert!(
-            sample_matches(&contract, &twelve, &[value], None, Some(&offsets)),
+            sample_matches(&clauses, &twelve, &[value], None),
             "x = {value}"
         );
         assert!(
-            !sample_matches(&contract, &eleven, &[value], None, Some(&offsets)),
+            !sample_matches(&clauses, &eleven, &[value], None),
             "x = {value}"
         );
     }
@@ -185,7 +173,11 @@ fn nested_lets_past_the_inline_depth_bind_like_the_inline_ones() {
          let j = i +% 1 in let a = j +% 100 in result == a; }",
     )
     .unwrap();
-    let (offsets, _) = axiom_parser::verified_abi_layout(&shadow.params).unwrap();
     let answer = Expr::Add(Box::new(Expr::Arg(0)), Box::new(Expr::Const(110)));
-    assert!(sample_matches(&shadow, &answer, &[1], None, Some(&offsets)));
+    assert!(sample_matches(
+        &Clauses::new(&shadow).unwrap(),
+        &answer,
+        &[1],
+        None
+    ));
 }

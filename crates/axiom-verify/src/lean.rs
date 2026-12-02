@@ -10,10 +10,10 @@
 //! arithmetic, comparisons, `let` and `if`. Anything else (lists, arrays,
 //! loops, calls, records) returns [`LeanExport::NotCovered`] with the reason.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use axiom_ami::Expr;
+use axiom_parser::typed;
 use axiom_parser::{BinaryOp, Contract, SpecExpr, Type};
 
 /// The outcome of [`export`].
@@ -193,18 +193,17 @@ fn build(
         contract,
         result,
     };
-    let empty = HashMap::new();
     let mut requires = Vec::new();
     let mut requires_defined = Vec::new();
     for clause in &contract.requires {
-        requires.push(ctx.boolean(clause, &empty)?);
-        requires_defined.push(ctx.defined(clause, &empty)?);
+        requires.push(ctx.clause_text(clause, None, "requires")?);
+        requires_defined.push(ctx.clause_defined(clause, None, "requires")?);
     }
     let mut ensures = Vec::new();
     let mut ensures_defined = Vec::new();
     for clause in &contract.ensures {
-        ensures.push(ctx.boolean(clause, &empty)?);
-        ensures_defined.push(ctx.defined(clause, &empty)?);
+        ensures.push(ctx.clause_text(clause, Some(&contract.return_type), "ensures")?);
+        ensures_defined.push(ctx.clause_defined(clause, Some(&contract.return_type), "ensures")?);
     }
 
     let inputs = all(&bool_params);
@@ -244,7 +243,7 @@ fn build(
         let args = hint
             .args
             .iter()
-            .map(|arg| ctx.value(arg, &empty).map(|term| term.text))
+            .map(|arg| ctx.expr_text(arg))
             .collect::<Result<Vec<_>, _>>()?;
         if !lemmas.contains(text) {
             lemmas += text;
@@ -468,68 +467,199 @@ fn candidate_defined(expr: &Expr, names: &[String], width: u32) -> Result<String
     })
 }
 
+/// The text of each name bound by a `let` in scope. Booleans and numbers have
+/// their own slots, as in the typed tree.
+#[derive(Default)]
+struct Scope {
+    bools: Vec<Term>,
+    nums: Vec<Term>,
+}
+
+fn set_slot(slots: &mut Vec<Term>, slot: usize, term: Term) {
+    if slot < slots.len() {
+        slots[slot] = term;
+    } else {
+        slots.push(term);
+    }
+}
+
+fn binary_op(op: &typed::Arith) -> BinaryOp {
+    match op {
+        typed::Arith::Add => BinaryOp::AddWrap,
+        typed::Arith::Sub => BinaryOp::SubWrap,
+        typed::Arith::SubChecked => BinaryOp::SubChecked,
+        typed::Arith::Mul => BinaryOp::MulWrap,
+        typed::Arith::Div => BinaryOp::Div,
+        typed::Arith::Rem => BinaryOp::Rem,
+        typed::Arith::Shl => BinaryOp::Shl,
+        typed::Arith::And => BinaryOp::BitAnd,
+        typed::Arith::Or => BinaryOp::BitOr,
+        typed::Arith::Xor => BinaryOp::BitXor,
+    }
+}
+
+fn compare_op(op: &typed::Cmp) -> BinaryOp {
+    match op {
+        typed::Cmp::Eq => BinaryOp::Eq,
+        typed::Cmp::Ne => BinaryOp::Ne,
+        typed::Cmp::Lt => BinaryOp::Lt,
+        typed::Cmp::Le => BinaryOp::Le,
+        typed::Cmp::Gt => BinaryOp::Gt,
+        typed::Cmp::Ge => BinaryOp::Ge,
+    }
+}
+
 impl Ctx<'_> {
-    fn boolean(&self, expr: &SpecExpr, locals: &HashMap<String, Term>) -> Result<String, String> {
-        let term = self.value(expr, locals)?;
-        if term.kind != Kind::Bool {
-            return Err("a `need` line or promise that is not yes/no".to_string());
-        }
-        Ok(term.text)
+    fn params(&self) -> Vec<(String, Type)> {
+        self.contract
+            .params
+            .iter()
+            .map(|param| (param.name.clone(), param.ty.clone()))
+            .collect()
     }
 
-    fn value(&self, expr: &SpecExpr, locals: &HashMap<String, Term>) -> Result<Term, String> {
+    /// A checked `requires` or `ensures` clause, as a Lean proposition.
+    fn clause_text(
+        &self,
+        expr: &SpecExpr,
+        result: Option<&Type>,
+        what: &str,
+    ) -> Result<String, String> {
+        let clause = typed::clause(expr, &self.params(), result, what)?;
+        self.bool_term(&clause, &mut Scope::default())
+            .map(|term| term.text)
+    }
+
+    /// The side condition of a checked clause, as Lean text.
+    fn clause_defined(
+        &self,
+        expr: &SpecExpr,
+        result: Option<&Type>,
+        what: &str,
+    ) -> Result<String, String> {
+        let clause = typed::clause(expr, &self.params(), result, what)?;
+        self.bool_defined(&clause, &mut Scope::default())
+    }
+
+    /// The text of a `hint` argument.
+    fn expr_text(&self, expr: &SpecExpr) -> Result<String, String> {
+        let term = typed::elaborate(expr, &self.params(), Some(&self.contract.return_type))?
+            .term
+            .ok_or_else(|| "values of this type are not covered".to_string())?;
+        self.term_text(&term, &mut Scope::default())
+    }
+
+    fn term_text(&self, term: &typed::Term, scope: &mut Scope) -> Result<String, String> {
+        match term {
+            typed::Term::Bool(term) => self.bool_term(term, scope).map(|term| term.text),
+            typed::Term::Num(term) => self.num_term(term, scope).map(|term| term.text),
+            typed::Term::Arr(_) => Err("arrays".to_string()),
+        }
+    }
+
+    /// Binds the text of `term` to `slot`, in the bank of its sort.
+    fn bind(&self, term: &typed::Term, slot: usize, scope: &mut Scope) -> Result<(), String> {
+        match term {
+            typed::Term::Bool(term) => {
+                let text = self.bool_term(term, scope)?;
+                set_slot(&mut scope.bools, slot, text);
+            }
+            typed::Term::Num(term) => {
+                let text = self.num_term(term, scope)?;
+                set_slot(&mut scope.nums, slot, text);
+            }
+            typed::Term::Arr(_) => return Err("arrays".to_string()),
+        }
+        Ok(())
+    }
+
+    fn term_defined(&self, term: &typed::Term, scope: &mut Scope) -> Result<String, String> {
+        match term {
+            typed::Term::Bool(term) => self.bool_defined(term, scope),
+            typed::Term::Num(term) => self.num_defined(term, scope),
+            typed::Term::Arr(_) => Err("arrays".to_string()),
+        }
+    }
+
+    fn bool_term(&self, expr: &typed::Bool, scope: &mut Scope) -> Result<Term, String> {
         let w = self.width;
         match expr {
-            SpecExpr::Ident(name) if name == "result" => Ok(self.result.clone()),
-            SpecExpr::Ident(name) if locals.contains_key(name) => Ok(locals[name].clone()),
-            SpecExpr::Ident(name) => {
-                let param = self
-                    .contract
-                    .params
-                    .iter()
-                    .find(|param| &param.name == name)
-                    .ok_or_else(|| format!("unknown name `{name}`"))?;
-                Ok(match param.ty {
-                    Type::I32 => Term {
-                        text: ident(name),
-                        kind: Kind::Signed,
-                    },
-                    Type::Bool => Term {
-                        text: format!("({} != 0#{w})", ident(name)),
-                        kind: Kind::Bool,
-                    },
-                    _ => Term {
-                        text: ident(name),
-                        kind: Kind::Unsigned,
-                    },
-                })
-            }
-            SpecExpr::Number(value) => Ok(Term {
-                text: literal(*value, w)?,
-                kind: Kind::Unsigned,
-            }),
-            SpecExpr::Bool(value) => Ok(Term {
+            typed::Bool::Lit(value) => Ok(Term {
                 text: value.to_string(),
                 kind: Kind::Bool,
             }),
-            SpecExpr::Let(name, value, body) => {
-                let value = self.value(value, locals)?;
-                let mut nested = locals.clone();
-                nested.insert(name.clone(), value);
-                self.value(body, &nested)
+            typed::Bool::Arg(index) => Ok(Term {
+                text: format!("({} != 0#{w})", ident(&self.contract.params[*index].name)),
+                kind: Kind::Bool,
+            }),
+            typed::Bool::Result => Ok(self.result.clone()),
+            typed::Bool::Local(slot) => Ok(scope.bools[*slot].clone()),
+            typed::Bool::Logic { and, lhs, rhs } => {
+                let op = if *and { BinaryOp::And } else { BinaryOp::Or };
+                let lhs = self.bool_term(lhs, scope)?;
+                let rhs = self.bool_term(rhs, scope)?;
+                binary(&op, &lhs, &rhs, w)
             }
-            SpecExpr::If(condition, then_branch, else_branch) => {
-                let condition = self.boolean(condition, locals)?;
-                let then_branch = self.value(then_branch, locals)?;
-                let else_branch = self.value(else_branch, locals)?;
-                let kind = match (then_branch.kind, else_branch.kind) {
-                    (Kind::Bool, Kind::Bool) => Kind::Bool,
-                    (Kind::Unsigned, Kind::Unsigned) => Kind::Unsigned,
-                    (Kind::Bool, _) | (_, Kind::Bool) => {
-                        return Err("if branches must have the same type".to_string());
-                    }
-                    _ => Kind::Signed,
-                };
+            typed::Bool::Compare { op, lhs, rhs } => {
+                let lhs = self.num_term(lhs, scope)?;
+                let rhs = self.num_term(rhs, scope)?;
+                binary(&compare_op(op), &lhs, &rhs, w)
+            }
+            typed::Bool::BoolEq { negate, lhs, rhs } => {
+                let op = if *negate { BinaryOp::Ne } else { BinaryOp::Eq };
+                let lhs = self.bool_term(lhs, scope)?;
+                let rhs = self.bool_term(rhs, scope)?;
+                binary(&op, &lhs, &rhs, w)
+            }
+            typed::Bool::ArrEq { .. } => Err("arrays".to_string()),
+            typed::Bool::If(condition, then_branch, else_branch) => {
+                let condition = self.bool_term(condition, scope)?.text;
+                let then_branch = self.bool_term(then_branch, scope)?;
+                let else_branch = self.bool_term(else_branch, scope)?;
+                Ok(Term {
+                    text: format!(
+                        "(bif {condition} then {} else {})",
+                        then_branch.text, else_branch.text
+                    ),
+                    kind: Kind::Bool,
+                })
+            }
+            typed::Bool::Let(let_) => {
+                self.bind(&let_.value, let_.slot, scope)?;
+                self.bool_term(&let_.body, scope)
+            }
+            typed::Bool::For(_) => Err("loops".to_string()),
+            typed::Bool::SelfCall(_) => Err(format!("calls (`{}`)", self.contract.name)),
+        }
+    }
+
+    fn num_term(&self, expr: &typed::Num, scope: &mut Scope) -> Result<Term, String> {
+        let w = self.width;
+        let kind = if expr.signed {
+            Kind::Signed
+        } else {
+            Kind::Unsigned
+        };
+        match &expr.node {
+            typed::NumNode::Lit(value) => Ok(Term {
+                text: literal(*value, w)?,
+                kind: Kind::Unsigned,
+            }),
+            typed::NumNode::Arg(index) => Ok(Term {
+                text: ident(&self.contract.params[*index].name),
+                kind,
+            }),
+            typed::NumNode::Result => Ok(self.result.clone()),
+            typed::NumNode::Local(slot) => Ok(scope.nums[*slot].clone()),
+            typed::NumNode::Arith { op, lhs, rhs } => {
+                let lhs = self.num_term(lhs, scope)?;
+                let rhs = self.num_term(rhs, scope)?;
+                binary(&binary_op(op), &lhs, &rhs, w)
+            }
+            typed::NumNode::If(condition, then_branch, else_branch) => {
+                let condition = self.bool_term(condition, scope)?.text;
+                let then_branch = self.num_term(then_branch, scope)?;
+                let else_branch = self.num_term(else_branch, scope)?;
                 Ok(Term {
                     text: format!(
                         "(bif {condition} then {} else {})",
@@ -538,60 +668,89 @@ impl Ctx<'_> {
                     kind,
                 })
             }
-            SpecExpr::Binary(op, lhs, rhs) => {
-                let lhs = self.value(lhs, locals)?;
-                let rhs = self.value(rhs, locals)?;
-                binary(op, &lhs, &rhs, w)
+            // Lean has no arrays yet, and a record field is not a number.
+            typed::NumNode::Index(..) => Err("arrays".to_string()),
+            typed::NumNode::Length(..) => Err("records".to_string()),
+            typed::NumNode::Let(let_) => {
+                self.bind(&let_.value, let_.slot, scope)?;
+                self.num_term(&let_.body, scope)
             }
-            SpecExpr::Text(_) => Err("text values".to_string()),
-            SpecExpr::List(_) => Err("list values".to_string()),
-            SpecExpr::Record { .. } | SpecExpr::Field(..) => Err("records".to_string()),
-            SpecExpr::Index(..) | SpecExpr::ArrayUpdate(..) => Err("arrays".to_string()),
-            SpecExpr::For { .. } => Err("loops".to_string()),
-            SpecExpr::Call(name, _) => Err(format!("calls (`{name}`)")),
+            typed::NumNode::For(_) => Err("loops".to_string()),
+            typed::NumNode::SelfCall(_) => Err(format!("calls (`{}`)", self.contract.name)),
         }
     }
 
-    /// Mirrors `spec_definedness`: every part is defined, `-!` stays at or
-    /// above zero, divisors are not zero, and an `if` only needs its taken
-    /// branch.
-    fn defined(&self, expr: &SpecExpr, locals: &HashMap<String, Term>) -> Result<String, String> {
-        let w = self.width;
+    /// The side condition of a boolean: every part is defined.
+    fn bool_defined(&self, expr: &typed::Bool, scope: &mut Scope) -> Result<String, String> {
         match expr {
-            SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) => Ok("true".to_string()),
-            SpecExpr::Let(name, value, body) => {
-                let defined = self.defined(value, locals)?;
-                let value = self.value(value, locals)?;
-                let mut nested = locals.clone();
-                nested.insert(name.clone(), value);
-                Ok(all(&[defined, self.defined(body, &nested)?]))
-            }
-            SpecExpr::If(condition, then_branch, else_branch) => Ok(format!(
-                "({} && (bif {} then {} else {}))",
-                self.defined(condition, locals)?,
-                self.boolean(condition, locals)?,
-                self.defined(then_branch, locals)?,
-                self.defined(else_branch, locals)?
-            )),
-            SpecExpr::Binary(op, lhs_expr, rhs_expr) => {
-                let mut parts = vec![
-                    self.defined(lhs_expr, locals)?,
-                    self.defined(rhs_expr, locals)?,
+            typed::Bool::Lit(_)
+            | typed::Bool::Arg(_)
+            | typed::Bool::Result
+            | typed::Bool::Local(_) => Ok("true".to_string()),
+            typed::Bool::Logic { lhs, rhs, .. } => {
+                let parts = [
+                    self.bool_defined(lhs, scope)?,
+                    self.bool_defined(rhs, scope)?,
                 ];
-                let lhs = self.value(lhs_expr, locals)?;
-                let rhs = self.value(rhs_expr, locals)?;
+                self.bool_term(expr, scope)?;
+                Ok(all(&parts))
+            }
+            typed::Bool::Compare { lhs, rhs, .. } => {
+                let parts = [self.num_defined(lhs, scope)?, self.num_defined(rhs, scope)?];
+                self.bool_term(expr, scope)?;
+                Ok(all(&parts))
+            }
+            typed::Bool::BoolEq { lhs, rhs, .. } => {
+                let parts = [
+                    self.bool_defined(lhs, scope)?,
+                    self.bool_defined(rhs, scope)?,
+                ];
+                self.bool_term(expr, scope)?;
+                Ok(all(&parts))
+            }
+            typed::Bool::ArrEq { .. } => Err("arrays".to_string()),
+            typed::Bool::If(condition, then_branch, else_branch) => Ok(format!(
+                "({} && (bif {} then {} else {}))",
+                self.bool_defined(condition, scope)?,
+                self.bool_term(condition, scope)?.text,
+                self.bool_defined(then_branch, scope)?,
+                self.bool_defined(else_branch, scope)?
+            )),
+            typed::Bool::Let(let_) => {
+                let defined = self.term_defined(&let_.value, scope)?;
+                self.bind(&let_.value, let_.slot, scope)?;
+                Ok(all(&[defined, self.bool_defined(&let_.body, scope)?]))
+            }
+            typed::Bool::For(_) => Err("loops".to_string()),
+            typed::Bool::SelfCall(_) => Err(format!("calls (`{}`)", self.contract.name)),
+        }
+    }
+
+    /// The side condition of a number: `-!` stays at or above zero, divisors
+    /// are not zero, and an `if` only needs its taken branch.
+    fn num_defined(&self, expr: &typed::Num, scope: &mut Scope) -> Result<String, String> {
+        let w = self.width;
+        match &expr.node {
+            typed::NumNode::Lit(_)
+            | typed::NumNode::Arg(_)
+            | typed::NumNode::Result
+            | typed::NumNode::Local(_) => Ok("true".to_string()),
+            typed::NumNode::Arith { op, lhs, rhs } => {
+                let mut parts = vec![self.num_defined(lhs, scope)?, self.num_defined(rhs, scope)?];
+                let lhs_term = self.num_term(lhs, scope)?;
+                let rhs_term = self.num_term(rhs, scope)?;
                 match op {
-                    BinaryOp::SubChecked => {
-                        parts.push(format!("(BitVec.ule {} {})", rhs.text, lhs.text));
+                    typed::Arith::SubChecked => {
+                        parts.push(format!("(BitVec.ule {} {})", rhs_term.text, lhs_term.text));
                     }
-                    BinaryOp::Div | BinaryOp::Rem => {
-                        parts.push(format!("({} != 0#{w})", rhs.text));
-                        if lhs.kind == Kind::Signed || rhs.kind == Kind::Signed {
+                    typed::Arith::Div | typed::Arith::Rem => {
+                        parts.push(format!("({} != 0#{w})", rhs_term.text));
+                        if lhs_term.kind == Kind::Signed || rhs_term.kind == Kind::Signed {
                             parts.push(format!(
                                 "!({} == (1#{w} <<< {}#{w}) && {} == (0#{w} - 1#{w}))",
-                                lhs.text,
+                                lhs_term.text,
                                 w - 1,
-                                rhs.text
+                                rhs_term.text
                             ));
                         }
                     }
@@ -599,7 +758,20 @@ impl Ctx<'_> {
                 }
                 Ok(all(&parts))
             }
-            other => self.value(other, locals).map(|_| "true".to_string()),
+            typed::NumNode::If(condition, then_branch, else_branch) => Ok(format!(
+                "({} && (bif {} then {} else {}))",
+                self.bool_defined(condition, scope)?,
+                self.bool_term(condition, scope)?.text,
+                self.num_defined(then_branch, scope)?,
+                self.num_defined(else_branch, scope)?
+            )),
+            typed::NumNode::Let(let_) => {
+                let defined = self.term_defined(&let_.value, scope)?;
+                self.bind(&let_.value, let_.slot, scope)?;
+                Ok(all(&[defined, self.num_defined(&let_.body, scope)?]))
+            }
+            // Anything else is defined exactly when it has a value here.
+            _ => self.num_term(expr, scope).map(|_| "true".to_string()),
         }
     }
 }

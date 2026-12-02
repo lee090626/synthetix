@@ -7,6 +7,7 @@ pub mod parser;
 mod recursion;
 mod repeat;
 pub mod simple;
+pub mod typed;
 mod types;
 pub use types::{value_ident, value_text};
 
@@ -283,16 +284,14 @@ pub fn validate(contract: &Contract) -> Result<(), String> {
         }
     }
 
+    let params: Vec<(String, Type)> = contract
+        .params
+        .iter()
+        .map(|param| (param.name.clone(), param.ty.clone()))
+        .collect();
     for (index, expr) in contract.requires.iter().enumerate() {
-        if type_of_expr(expr, &names, None)
-            .map_err(|error| type_error(contract.requires_spans.get(index).copied(), error))?
-            != Type::Bool
-        {
-            return Err(type_error(
-                contract.requires_spans.get(index).copied(),
-                "requires clause must be boolean",
-            ));
-        }
+        typed::check_clause(expr, &params, None, "requires")
+            .map_err(|error| type_error(contract.requires_spans.get(index).copied(), error))?;
     }
     for (index, expr) in contract.ensures.iter().enumerate() {
         if !mentions_result(expr) {
@@ -301,15 +300,8 @@ pub fn validate(contract: &Contract) -> Result<(), String> {
                 "ensures clause must constrain result",
             ));
         }
-        if type_of_expr(expr, &names, Some(&contract.return_type))
-            .map_err(|error| type_error(contract.ensures_spans.get(index).copied(), error))?
-            != Type::Bool
-        {
-            return Err(type_error(
-                contract.ensures_spans.get(index).copied(),
-                "ensures clause must be boolean",
-            ));
-        }
+        typed::check_clause(expr, &params, Some(&contract.return_type), "ensures")
+            .map_err(|error| type_error(contract.ensures_spans.get(index).copied(), error))?;
     }
     Ok(())
 }
@@ -633,7 +625,12 @@ pub fn verified_abi_layout(params: &[Param]) -> Result<(Vec<usize>, usize), Stri
     Ok((offsets, arity))
 }
 
-fn numeric_type(lhs: &SpecExpr, lhs_type: &Type, rhs: &SpecExpr, rhs_type: &Type) -> Option<Type> {
+pub(crate) fn numeric_type(
+    lhs: &SpecExpr,
+    lhs_type: &Type,
+    rhs: &SpecExpr,
+    rhs_type: &Type,
+) -> Option<Type> {
     match (lhs_type, rhs_type) {
         (Type::U32, Type::U32) => Some(Type::U32),
         (Type::I32, Type::I32) => Some(Type::I32),
@@ -695,7 +692,7 @@ fn mentions_result(expr: &SpecExpr) -> bool {
     }
 }
 
-fn contains_for(expr: &SpecExpr) -> bool {
+pub(crate) fn contains_for(expr: &SpecExpr) -> bool {
     match expr {
         SpecExpr::For { .. } => true,
         SpecExpr::Binary(_, lhs, rhs) => contains_for(lhs) || contains_for(rhs),
@@ -714,160 +711,18 @@ fn contains_for(expr: &SpecExpr) -> bool {
     }
 }
 
+/// The type of `expr`, checked against the names in scope (their types) and
+/// the return type `result` has. Checking is [`typed::elaborate`].
 pub fn type_of_expr(
     expr: &SpecExpr,
     names: &std::collections::HashMap<String, Type>,
     result_type: Option<&Type>,
 ) -> Result<Type, String> {
-    match expr {
-        SpecExpr::Ident(name) if name == "result" => result_type
-            .cloned()
-            .ok_or_else(|| "result is only available in ensures clauses".to_string()),
-        SpecExpr::Ident(name) if names.contains_key(name) => Ok(names[name].clone()),
-        SpecExpr::Ident(name) => Err(format!("unknown identifier: {name}")),
-        SpecExpr::Number(_) => Ok(Type::U32),
-        SpecExpr::Bool(_) => Ok(Type::Bool),
-        SpecExpr::Text(_) => Ok(Type::Text),
-        SpecExpr::List(values) => {
-            let Some(first) = values.first() else {
-                return Ok(Type::List(Box::new(Type::Unknown)));
-            };
-            let item_type = type_of_expr(first, names, result_type)?;
-            for value in &values[1..] {
-                if type_of_expr(value, names, result_type)? != item_type {
-                    return Err("list values must have the same type".to_string());
-                }
-            }
-            Ok(Type::List(Box::new(item_type)))
-        }
-        SpecExpr::Record { name, .. } => Ok(Type::Record(name.clone())),
-        SpecExpr::Field(value, field) => match type_of_expr(value, names, result_type)? {
-            Type::FixedArray(_, _) if field == "length" => Ok(Type::U32),
-            _ => Err("field access requires a page record context".to_string()),
-        },
-        SpecExpr::Index(array, index) => {
-            let array_type = type_of_expr(array, names, result_type)?;
-            let index_type = type_of_expr(index, names, result_type)?;
-            match array_type {
-                Type::FixedArray(element, _) if matches!(index_type, Type::U32 | Type::I32) => {
-                    Ok(*element)
-                }
-                Type::FixedArray(_, _) => Err("array index must be u32 or i32".to_string()),
-                _ => Err("indexed reads require a fixed verified array".to_string()),
-            }
-        }
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            let array_type = type_of_expr(array, names, result_type)?;
-            let index_type = type_of_expr(index, names, result_type)?;
-            let value_type = type_of_expr(value, names, result_type)?;
-            match &array_type {
-                Type::FixedArray(element, _)
-                    if matches!(index_type, Type::U32 | Type::I32) && value_type == **element =>
-                {
-                    Ok(array_type)
-                }
-                Type::FixedArray(_, _) if !matches!(index_type, Type::U32 | Type::I32) => {
-                    Err("array index must be u32 or i32".to_string())
-                }
-                Type::FixedArray(_, _) => Err("array update value has the wrong type".to_string()),
-                _ => Err("array_update requires a fixed verified array".to_string()),
-            }
-        }
-        SpecExpr::For {
-            index,
-            start,
-            end,
-            accumulator,
-            initial,
-            invariant,
-            body,
-        } => {
-            if end < start || end - start > MAX_VERIFIED_LOOP_ITERATIONS {
-                return Err("bounded loop exceeds the verified iteration limit".to_string());
-            }
-            if index == accumulator {
-                return Err("loop index and accumulator must have different names".to_string());
-            }
-            if [initial.as_ref(), invariant.as_ref(), body.as_ref()]
-                .iter()
-                .any(|expr| contains_for(expr))
-            {
-                return Err("nested bounded loops are not supported".to_string());
-            }
-            let initial_type = type_of_expr(initial, names, result_type)?;
-            let mut nested = names.clone();
-            nested.insert(index.clone(), Type::U32);
-            nested.insert(accumulator.clone(), initial_type.clone());
-            if type_of_expr(invariant, &nested, result_type)? != Type::Bool {
-                return Err("loop invariant must be boolean".to_string());
-            }
-            let body_type = type_of_expr(body, &nested, result_type)?;
-            if body_type != initial_type {
-                return Err("loop body must return the accumulator type".to_string());
-            }
-            Ok(initial_type)
-        }
-        SpecExpr::Let(name, value, body) => {
-            let value_type = type_of_expr(value, names, result_type)?;
-            let mut nested = names.clone();
-            nested.insert(name.clone(), value_type);
-            type_of_expr(body, &nested, result_type)
-        }
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            if type_of_expr(condition, names, result_type)? != Type::Bool {
-                return Err("if condition must be boolean".to_string());
-            }
-            let then_type = type_of_expr(then_branch, names, result_type)?;
-            let else_type = type_of_expr(else_branch, names, result_type)?;
-            if then_type == else_type {
-                return Ok(then_type);
-            }
-            match numeric_type(then_branch, &then_type, else_branch, &else_type) {
-                Some(ty) => Ok(ty),
-                None => Err("if branches must have the same type".to_string()),
-            }
-        }
-        SpecExpr::Call(name, _) => Err(format!(
-            "`{name}` is not defined in this file; if it comes from another file, run `axiom check` in the project folder"
-        )),
-        SpecExpr::Binary(op, lhs, rhs) => {
-            let lhs_type = type_of_expr(lhs, names, result_type)?;
-            let rhs_type = type_of_expr(rhs, names, result_type)?;
-            match op {
-                BinaryOp::AddWrap
-                | BinaryOp::SubWrap
-                | BinaryOp::SubChecked
-                | BinaryOp::MulWrap
-                | BinaryOp::Div
-                | BinaryOp::Rem
-                | BinaryOp::Shl
-                | BinaryOp::BitAnd
-                | BinaryOp::BitOr
-                | BinaryOp::BitXor
-                    if numeric_type(lhs, &lhs_type, rhs, &rhs_type).is_some() =>
-                {
-                    Ok(numeric_type(lhs, &lhs_type, rhs, &rhs_type).unwrap())
-                }
-                BinaryOp::Eq | BinaryOp::Ne
-                    if lhs_type == rhs_type
-                        || numeric_type(lhs, &lhs_type, rhs, &rhs_type).is_some() =>
-                {
-                    Ok(Type::Bool)
-                }
-                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                    if numeric_type(lhs, &lhs_type, rhs, &rhs_type).is_some() =>
-                {
-                    Ok(Type::Bool)
-                }
-                BinaryOp::And | BinaryOp::Or
-                    if lhs_type == Type::Bool && rhs_type == Type::Bool =>
-                {
-                    Ok(Type::Bool)
-                }
-                _ => Err(format!("operator {:?} has incompatible operands", op)),
-            }
-        }
-    }
+    let params: Vec<(String, Type)> = names
+        .iter()
+        .map(|(name, ty)| (name.clone(), ty.clone()))
+        .collect();
+    typed::elaborate(expr, &params, result_type).map(|elaborated| elaborated.ty)
 }
 
 #[cfg(test)]
