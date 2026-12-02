@@ -2,13 +2,14 @@
 //!
 //! This module deliberately does not call the AMI evaluator or Z3. It is the
 //! independent comparison point for AMI, verification, and WASM tests.
-
-use std::collections::HashMap;
+//!
+//! Specification expressions are evaluated from the typed tree the parser
+//! builds ([`axiom_parser::typed`]), so a condition is a boolean and an index
+//! a number by construction, not by a check here.
 
 use axiom_ami::Expr;
-use axiom_parser::{BinaryOp, Contract, SpecExpr, Type};
-
-type Numeric = (u32, bool);
+use axiom_parser::typed::{self, Arith, Arr, Bool, Cmp, Loop, Num, NumNode, Term};
+use axiom_parser::{Contract, SpecExpr, Type};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -126,7 +127,12 @@ pub fn eval_spec(
             args.len()
         ));
     }
-    eval_spec_with_locals(expr, contract, args, result, &HashMap::new())
+    let elaborated = typed::elaborate(expr, &params_of(contract), Some(&contract.return_type))?;
+    let term = elaborated
+        .term
+        .ok_or_else(|| "non-scalar expressions cannot be evaluated as contracts".to_string())?;
+    let mut cx = Cx::new(contract, args, result)?;
+    term_value(&term, &mut cx)
 }
 
 /// Checks a concrete input using the contract implication
@@ -146,317 +152,334 @@ pub fn contract_holds(contract: &Contract, candidate: &Expr, args: &[u32]) -> Re
         }
     }
 
-    for expr in &contract.requires {
-        match eval_spec(expr, contract, args, 0)? {
-            Value::Bool(true) => {}
-            Value::Bool(false) => return Ok(true),
-            _ => return Err("requires clause must be boolean".to_string()),
-        }
-    }
-
-    let result = eval_ami(candidate, args)?;
-    contract
+    let params = params_of(contract);
+    let requires = contract
+        .requires
+        .iter()
+        .map(|expr| typed::clause(expr, &params, None, "requires"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ensures = contract
         .ensures
         .iter()
-        .map(|expr| eval_spec(expr, contract, args, result))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .try_fold(true, |all, value| match value {
-            Value::Bool(value) => Ok(all && value),
-            _ => Err("ensures clause must be boolean".to_string()),
-        })
+        .map(|expr| typed::clause(expr, &params, Some(&contract.return_type), "ensures"))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut cx = Cx::new(contract, args, 0)?;
+    for requirement in &requires {
+        if !eval_bool(requirement, &mut cx)? {
+            return Ok(true);
+        }
+    }
+    cx.result = eval_ami(candidate, args)?;
+    let mut holds = true;
+    for clause in &ensures {
+        let value = eval_bool(clause, &mut cx)?;
+        holds = holds && value;
+    }
+    Ok(holds)
 }
 
-fn eval_spec_with_locals(
-    expr: &SpecExpr,
-    contract: &Contract,
-    args: &[u32],
+/// Clauses are never elaborated with self-calls (the checker rejects them), so
+/// this is reached only by a fn body evaluated as a clause.
+const SELF_CALL_IN_CLAUSE: &str = "self-calls are only evaluated in fn implementations";
+
+fn params_of(contract: &Contract) -> Vec<(String, Type)> {
+    contract
+        .params
+        .iter()
+        .map(|param| (param.name.clone(), param.ty.clone()))
+        .collect()
+}
+
+/// The inputs and the bound slots while an expression runs.
+struct Cx<'a> {
+    args: &'a [u32],
     result: u32,
-    locals: &HashMap<String, Value>,
-) -> Result<Value, String> {
-    match expr {
-        SpecExpr::Ident(name) if name == "result" => match contract.return_type {
-            Type::U32 => Ok(Value::U32(result)),
-            Type::I32 => Ok(Value::I32(result as i32)),
-            Type::Bool => Ok(Value::Bool(result != 0)),
-            _ => Err("non-scalar contract result cannot be evaluated".to_string()),
-        },
-        SpecExpr::Ident(name) if locals.contains_key(name) => Ok(locals[name].clone()),
-        SpecExpr::Ident(name) => {
-            let index = contract
-                .params
-                .iter()
-                .position(|param| param.name == *name)
-                .ok_or_else(|| format!("unknown identifier: {name}"))?;
-            let (offsets, _) = axiom_parser::verified_abi_layout(&contract.params)?;
-            let offset = offsets[index];
-            match contract.params[index].ty {
-                Type::U32 => Ok(Value::U32(args[offset])),
-                Type::I32 => Ok(Value::I32(args[offset] as i32)),
-                Type::Bool => Ok(Value::Bool(args[offset] != 0)),
-                Type::FixedArray(_, length) => {
-                    Ok(Value::Array(args[offset..offset + length].to_vec()))
-                }
-                _ => Err(format!("non-scalar parameter cannot be evaluated: {name}")),
-            }
-        }
-        SpecExpr::Number(value) => Ok(Value::U32(*value as u32)),
-        SpecExpr::Bool(value) => Ok(Value::Bool(*value)),
-        SpecExpr::Field(value, field) => {
-            match eval_spec_with_locals(value, contract, args, result, locals)? {
-                Value::Array(values) if field == "length" => Ok(Value::U32(values.len() as u32)),
-                _ => Err("field access is only supported for fixed array length".to_string()),
-            }
-        }
-        SpecExpr::Index(array, index) => {
-            let array = eval_spec_with_locals(array, contract, args, result, locals)?;
-            let index = eval_spec_with_locals(index, contract, args, result, locals)?;
-            let Value::Array(values) = array else {
-                return Err("indexed reads require a fixed verified array".to_string());
-            };
-            let index = checked_array_index(index, values.len())?;
-            Ok(Value::U32(values[index]))
-        }
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            let array = eval_spec_with_locals(array, contract, args, result, locals)?;
-            let index = eval_spec_with_locals(index, contract, args, result, locals)?;
-            let value = eval_spec_with_locals(value, contract, args, result, locals)?;
-            let Value::Array(mut values) = array else {
-                return Err("array_update requires a fixed verified array".to_string());
-            };
-            let index = checked_array_index(index, values.len())?;
-            let Value::U32(value) = value else {
-                return Err("array update value must be u32".to_string());
-            };
-            values[index] = value;
-            Ok(Value::Array(values))
-        }
-        SpecExpr::Text(_) | SpecExpr::List(_) | SpecExpr::Record { .. } => {
-            Err("non-scalar expressions cannot be evaluated as contracts".to_string())
-        }
-        SpecExpr::Let(name, value, body) => {
-            let value = eval_spec_with_locals(value, contract, args, result, locals)?;
-            let mut nested = locals.clone();
-            nested.insert(name.clone(), value);
-            eval_spec_with_locals(body, contract, args, result, &nested)
-        }
-        SpecExpr::For {
-            index,
-            start,
-            end,
-            accumulator,
-            initial,
-            invariant,
-            body,
-        } => {
-            if end < start || end - start > axiom_parser::MAX_VERIFIED_LOOP_ITERATIONS {
-                return Err("bounded loop exceeds the verified iteration limit".to_string());
-            }
-            let mut current = eval_spec_with_locals(initial, contract, args, result, locals)?;
-            for iteration in *start..*end {
-                let mut nested = locals.clone();
-                nested.insert(index.clone(), Value::U32(iteration));
-                nested.insert(accumulator.clone(), current.clone());
-                match eval_spec_with_locals(invariant, contract, args, result, &nested)? {
-                    Value::Bool(true) => {}
-                    Value::Bool(false) => {
-                        return Err(format!("loop invariant failed at iteration {iteration}"));
-                    }
-                    _ => return Err("loop invariant must be boolean".to_string()),
-                }
-                current = eval_spec_with_locals(body, contract, args, result, &nested)?;
-            }
-            let mut nested = locals.clone();
-            nested.insert(index.clone(), Value::U32(*end));
-            nested.insert(accumulator.clone(), current.clone());
-            match eval_spec_with_locals(invariant, contract, args, result, &nested)? {
-                Value::Bool(true) => Ok(current),
-                Value::Bool(false) => Err(format!("loop invariant failed at exit {end}")),
-                _ => Err("loop invariant must be boolean".to_string()),
-            }
-        }
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            let condition = match eval_spec_with_locals(condition, contract, args, result, locals)?
-            {
-                Value::Bool(value) => value,
-                _ => return Err("if condition must be boolean".to_string()),
-            };
-            eval_spec_with_locals(
-                if condition { then_branch } else { else_branch },
-                contract,
-                args,
-                result,
-                locals,
-            )
-        }
-        SpecExpr::Call(name, _) => Err(format!("unresolved contract call: {name}")),
-        SpecExpr::Binary(BinaryOp::And, lhs, rhs) => {
-            let lhs = eval_spec_with_locals(lhs, contract, args, result, locals)?;
-            match lhs {
-                Value::Bool(false) => Ok(Value::Bool(false)),
-                Value::Bool(true) => eval_spec_with_locals(rhs, contract, args, result, locals),
-                _ => Err("operator And requires boolean operands".to_string()),
-            }
-        }
-        SpecExpr::Binary(BinaryOp::Or, lhs, rhs) => {
-            let lhs = eval_spec_with_locals(lhs, contract, args, result, locals)?;
-            match lhs {
-                Value::Bool(true) => Ok(Value::Bool(true)),
-                Value::Bool(false) => eval_spec_with_locals(rhs, contract, args, result, locals),
-                _ => Err("operator Or requires boolean operands".to_string()),
-            }
-        }
-        SpecExpr::Binary(op, lhs, rhs) => {
-            let lhs = eval_spec_with_locals(lhs, contract, args, result, locals)?;
-            let rhs = eval_spec_with_locals(rhs, contract, args, result, locals)?;
-            eval_binary(op, lhs, rhs)
-        }
+    /// Each parameter's first flattened input and its width (its length for
+    /// an array, 1 otherwise), in parameter order.
+    layout: Vec<(usize, usize)>,
+    bools: Vec<bool>,
+    nums: Vec<u32>,
+    arrs: Vec<Vec<u32>>,
+}
+
+impl<'a> Cx<'a> {
+    fn new(contract: &Contract, args: &'a [u32], result: u32) -> Result<Self, String> {
+        let (offsets, _) = axiom_parser::verified_abi_layout(&contract.params)?;
+        let layout = contract
+            .params
+            .iter()
+            .zip(offsets)
+            .map(|(param, offset)| match &param.ty {
+                Type::FixedArray(_, length) => (offset, *length),
+                _ => (offset, 1),
+            })
+            .collect();
+        Ok(Cx {
+            args,
+            result,
+            layout,
+            bools: Vec::new(),
+            nums: Vec::new(),
+            arrs: Vec::new(),
+        })
     }
 }
 
-fn eval_binary(op: &BinaryOp, lhs: Value, rhs: Value) -> Result<Value, String> {
-    match op {
-        BinaryOp::AddWrap => numeric(lhs, rhs, u32::wrapping_add),
-        BinaryOp::SubWrap => numeric(lhs, rhs, u32::wrapping_sub),
-        BinaryOp::SubChecked => match (lhs, rhs) {
-            (Value::U32(lhs), Value::U32(rhs)) => lhs
-                .checked_sub(rhs)
-                .map(Value::U32)
-                .ok_or_else(|| "subtraction below 0".to_string()),
-            _ => Err("checked subtraction is only supported for u32".to_string()),
-        },
-        BinaryOp::MulWrap => numeric(lhs, rhs, u32::wrapping_mul),
-        BinaryOp::Div => match (lhs, rhs) {
-            (Value::U32(lhs), Value::U32(rhs)) => lhs
-                .checked_div(rhs)
-                .map(Value::U32)
-                .ok_or_else(|| "division by zero".to_string()),
-            (Value::I32(lhs), Value::I32(rhs)) => lhs
-                .checked_div(rhs)
-                .map(Value::I32)
-                .ok_or_else(|| "division by zero or overflow".to_string()),
-            (Value::I32(lhs), Value::U32(rhs)) => lhs
-                .checked_div(rhs as i32)
-                .map(Value::I32)
-                .ok_or_else(|| "division by zero or overflow".to_string()),
-            (Value::U32(lhs), Value::I32(rhs)) => (lhs as i32)
-                .checked_div(rhs)
-                .map(Value::I32)
-                .ok_or_else(|| "division by zero or overflow".to_string()),
-            _ => Err("division is only supported for u32".to_string()),
-        },
-        BinaryOp::Rem => match (lhs, rhs) {
-            (Value::U32(lhs), Value::U32(rhs)) => lhs
-                .checked_rem(rhs)
-                .map(Value::U32)
-                .ok_or_else(|| "division by zero".to_string()),
-            (Value::I32(lhs), Value::I32(rhs)) => lhs
-                .checked_rem(rhs)
-                .map(Value::I32)
-                .ok_or_else(|| "division by zero or overflow".to_string()),
-            (Value::I32(lhs), Value::U32(rhs)) => lhs
-                .checked_rem(rhs as i32)
-                .map(Value::I32)
-                .ok_or_else(|| "division by zero or overflow".to_string()),
-            (Value::U32(lhs), Value::I32(rhs)) => (lhs as i32)
-                .checked_rem(rhs)
-                .map(Value::I32)
-                .ok_or_else(|| "division by zero or overflow".to_string()),
-            _ => Err("division is only supported for u32".to_string()),
-        },
-        BinaryOp::Shl => numeric(lhs, rhs, |lhs, rhs| lhs.wrapping_shl(rhs & 31)),
-        BinaryOp::BitAnd => numeric(lhs, rhs, |lhs, rhs| lhs & rhs),
-        BinaryOp::BitOr => numeric(lhs, rhs, |lhs, rhs| lhs | rhs),
-        BinaryOp::BitXor => numeric(lhs, rhs, |lhs, rhs| lhs ^ rhs),
-        BinaryOp::Eq => equality(lhs, rhs, false),
-        BinaryOp::Ne => equality(lhs, rhs, true),
-        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            let (lhs, rhs) = numeric_bits(lhs, rhs)?;
-            let result = if lhs.1 || rhs.1 {
-                compare_signed(op, lhs.0 as i32, rhs.0 as i32)
-            } else {
-                compare_unsigned(op, lhs.0, rhs.0)
-            };
-            Ok(Value::Bool(result))
-        }
-        BinaryOp::And | BinaryOp::Or => match (lhs, rhs) {
-            (Value::Bool(lhs), Value::Bool(rhs)) => Ok(Value::Bool(if *op == BinaryOp::And {
-                lhs && rhs
-            } else {
-                lhs || rhs
-            })),
-            _ => Err(format!("operator {op:?} requires boolean operands")),
-        },
-    }
-}
-
-fn numeric(
-    lhs: Value,
-    rhs: Value,
-    operation: impl FnOnce(u32, u32) -> u32,
-) -> Result<Value, String> {
-    let (lhs, rhs) = numeric_bits(lhs, rhs)?;
-    let result = operation(lhs.0, rhs.0);
-    Ok(if lhs.1 || rhs.1 {
-        Value::I32(result as i32)
+/// Stores `value` in `slot`. Slots are allocated in stack order, so a slot is
+/// either in use already or is the next one.
+fn set<T>(slots: &mut Vec<T>, slot: usize, value: T) {
+    if slot < slots.len() {
+        slots[slot] = value;
     } else {
-        Value::U32(result)
+        slots.push(value);
+    }
+}
+
+fn bind_bool(cx: &mut Cx<'_>, slot: usize, value: bool) {
+    set(&mut cx.bools, slot, value);
+}
+
+fn bind_num(cx: &mut Cx<'_>, slot: usize, value: u32) {
+    set(&mut cx.nums, slot, value);
+}
+
+fn bind_arr(cx: &mut Cx<'_>, slot: usize, value: Vec<u32>) {
+    set(&mut cx.arrs, slot, value);
+}
+
+/// Evaluates `term` and stores it in `slot`, where its body reads it.
+fn bind(term: &Term, slot: usize, cx: &mut Cx<'_>) -> Result<(), String> {
+    match term {
+        Term::Bool(term) => {
+            let value = eval_bool(term, cx)?;
+            bind_bool(cx, slot, value);
+        }
+        Term::Num(term) => {
+            let value = eval_num(term, cx)?;
+            bind_num(cx, slot, value);
+        }
+        Term::Arr(term) => {
+            let value = eval_arr(term, cx)?;
+            bind_arr(cx, slot, value);
+        }
+    }
+    Ok(())
+}
+
+fn term_value(term: &Term, cx: &mut Cx<'_>) -> Result<Value, String> {
+    Ok(match term {
+        Term::Bool(expr) => Value::Bool(eval_bool(expr, cx)?),
+        Term::Num(expr) => {
+            let bits = eval_num(expr, cx)?;
+            if expr.signed {
+                Value::I32(bits as i32)
+            } else {
+                Value::U32(bits)
+            }
+        }
+        Term::Arr(expr) => Value::Array(eval_arr(expr, cx)?),
     })
 }
 
-fn numeric_bits(lhs: Value, rhs: Value) -> Result<(Numeric, Numeric), String> {
-    match (lhs, rhs) {
-        (Value::U32(lhs), Value::U32(rhs)) => Ok(((lhs, false), (rhs, false))),
-        (Value::I32(lhs), Value::I32(rhs)) => Ok(((lhs as u32, true), (rhs as u32, true))),
-        (Value::I32(lhs), Value::U32(rhs)) => Ok(((lhs as u32, true), (rhs, false))),
-        (Value::U32(lhs), Value::I32(rhs)) => Ok(((lhs, false), (rhs as u32, true))),
-        _ => Err("operator requires numeric operands".to_string()),
+/// Runs a bounded loop: `initial`, then `body` for each index, checking the
+/// invariant before every step and once at the end.
+fn run_loop<T, V: Clone>(
+    loop_: &Loop<T>,
+    cx: &mut Cx<'_>,
+    eval: fn(&T, &mut Cx<'_>) -> Result<V, String>,
+    bind_acc: fn(&mut Cx<'_>, usize, V),
+) -> Result<V, String> {
+    let mut current = eval(&loop_.initial, cx)?;
+    for iteration in loop_.start..loop_.end {
+        bind_num(cx, loop_.index, iteration);
+        bind_acc(cx, loop_.acc, current.clone());
+        if !eval_bool(&loop_.invariant, cx)? {
+            return Err(format!("loop invariant failed at iteration {iteration}"));
+        }
+        current = eval(&loop_.body, cx)?;
+    }
+    bind_num(cx, loop_.index, loop_.end);
+    bind_acc(cx, loop_.acc, current.clone());
+    if eval_bool(&loop_.invariant, cx)? {
+        Ok(current)
+    } else {
+        Err(format!("loop invariant failed at exit {}", loop_.end))
     }
 }
 
-fn equality(lhs: Value, rhs: Value, negate: bool) -> Result<Value, String> {
-    let equal = match (lhs, rhs) {
-        (Value::Bool(lhs), Value::Bool(rhs)) => lhs == rhs,
-        (Value::Array(lhs), Value::Array(rhs)) => lhs == rhs,
-        (lhs, rhs) => {
-            let (lhs, rhs) = numeric_bits(lhs, rhs)?;
-            lhs.0 == rhs.0
+fn eval_bool(expr: &Bool, cx: &mut Cx<'_>) -> Result<bool, String> {
+    Ok(match expr {
+        Bool::Lit(value) => *value,
+        Bool::Arg(index) => cx.args[cx.layout[*index].0] != 0,
+        Bool::Result => cx.result != 0,
+        Bool::Local(slot) => cx.bools[*slot],
+        Bool::Logic { and, lhs, rhs } => {
+            let lhs = eval_bool(lhs, cx)?;
+            // The right side runs only when the left side does not decide it.
+            if lhs == *and {
+                eval_bool(rhs, cx)?
+            } else {
+                lhs
+            }
         }
-    };
-    Ok(Value::Bool(if negate { !equal } else { equal }))
+        Bool::Compare { op, lhs, rhs } => {
+            let signed = lhs.signed || rhs.signed;
+            let lhs = eval_num(lhs, cx)?;
+            let rhs = eval_num(rhs, cx)?;
+            compare(*op, signed, lhs, rhs)
+        }
+        Bool::BoolEq { negate, lhs, rhs } => {
+            let lhs = eval_bool(lhs, cx)?;
+            let rhs = eval_bool(rhs, cx)?;
+            (lhs == rhs) != *negate
+        }
+        Bool::ArrEq { negate, lhs, rhs } => {
+            let lhs = eval_arr(lhs, cx)?;
+            let rhs = eval_arr(rhs, cx)?;
+            (lhs == rhs) != *negate
+        }
+        Bool::If(condition, then_branch, else_branch) => {
+            if eval_bool(condition, cx)? {
+                eval_bool(then_branch, cx)?
+            } else {
+                eval_bool(else_branch, cx)?
+            }
+        }
+        Bool::Let(let_) => {
+            bind(&let_.value, let_.slot, cx)?;
+            eval_bool(&let_.body, cx)?
+        }
+        Bool::For(loop_) => run_loop(loop_, cx, eval_bool, bind_bool)?,
+        Bool::SelfCall(_) => return Err(SELF_CALL_IN_CLAUSE.to_string()),
+    })
 }
 
-fn checked_array_index(index: Value, length: usize) -> Result<usize, String> {
-    let index = match index {
-        Value::U32(index) => index as usize,
-        Value::I32(index) if index >= 0 => index as usize,
-        Value::I32(_) => return Err("fixed array index is negative".to_string()),
-        _ => return Err("array index must be u32 or i32".to_string()),
+fn eval_num(expr: &Num, cx: &mut Cx<'_>) -> Result<u32, String> {
+    Ok(match &expr.node {
+        NumNode::Lit(value) => *value as u32,
+        NumNode::Arg(index) => cx.args[cx.layout[*index].0],
+        NumNode::Result => cx.result,
+        NumNode::Local(slot) => cx.nums[*slot],
+        NumNode::Arith { op, lhs, rhs } => {
+            let lhs = eval_num(lhs, cx)?;
+            let rhs = eval_num(rhs, cx)?;
+            arith(*op, expr.signed, lhs, rhs)?
+        }
+        NumNode::If(condition, then_branch, else_branch) => {
+            if eval_bool(condition, cx)? {
+                eval_num(then_branch, cx)?
+            } else {
+                eval_num(else_branch, cx)?
+            }
+        }
+        NumNode::Index(array, index) => {
+            let values = eval_arr(array, cx)?;
+            let index_bits = eval_num(index, cx)?;
+            values[checked_index(index_bits, index.signed, values.len())?]
+        }
+        NumNode::Length(array) => eval_arr(array, cx)?.len() as u32,
+        NumNode::Let(let_) => {
+            bind(&let_.value, let_.slot, cx)?;
+            eval_num(&let_.body, cx)?
+        }
+        NumNode::For(loop_) => run_loop(loop_, cx, eval_num, bind_num)?,
+        NumNode::SelfCall(_) => return Err(SELF_CALL_IN_CLAUSE.to_string()),
+    })
+}
+
+fn eval_arr(expr: &Arr, cx: &mut Cx<'_>) -> Result<Vec<u32>, String> {
+    Ok(match expr {
+        Arr::Arg(index) => {
+            let (offset, width) = cx.layout[*index];
+            cx.args[offset..offset + width].to_vec()
+        }
+        Arr::Local(slot) => cx.arrs[*slot].clone(),
+        Arr::Update {
+            array,
+            index,
+            value,
+        } => {
+            let mut values = eval_arr(array, cx)?;
+            let index_bits = eval_num(index, cx)?;
+            let value = eval_num(value, cx)?;
+            let at = checked_index(index_bits, index.signed, values.len())?;
+            values[at] = value;
+            values
+        }
+        Arr::If(condition, then_branch, else_branch) => {
+            if eval_bool(condition, cx)? {
+                eval_arr(then_branch, cx)?
+            } else {
+                eval_arr(else_branch, cx)?
+            }
+        }
+        Arr::Let(let_) => {
+            bind(&let_.value, let_.slot, cx)?;
+            eval_arr(&let_.body, cx)?
+        }
+        Arr::For(loop_) => run_loop(loop_, cx, eval_arr, bind_arr)?,
+    })
+}
+
+fn arith(op: Arith, signed: bool, lhs: u32, rhs: u32) -> Result<u32, String> {
+    Ok(match op {
+        Arith::Add => lhs.wrapping_add(rhs),
+        Arith::Sub => lhs.wrapping_sub(rhs),
+        Arith::SubChecked => {
+            if signed {
+                return Err("checked subtraction is only supported for u32".to_string());
+            }
+            lhs.checked_sub(rhs)
+                .ok_or_else(|| "subtraction below 0".to_string())?
+        }
+        Arith::Mul => lhs.wrapping_mul(rhs),
+        Arith::Div if signed => (lhs as i32)
+            .checked_div(rhs as i32)
+            .ok_or_else(|| "division by zero or overflow".to_string())?
+            as u32,
+        Arith::Div => lhs
+            .checked_div(rhs)
+            .ok_or_else(|| "division by zero".to_string())?,
+        Arith::Rem if signed => (lhs as i32)
+            .checked_rem(rhs as i32)
+            .ok_or_else(|| "division by zero or overflow".to_string())?
+            as u32,
+        Arith::Rem => lhs
+            .checked_rem(rhs)
+            .ok_or_else(|| "division by zero".to_string())?,
+        Arith::Shl => lhs.wrapping_shl(rhs & 31),
+        Arith::And => lhs & rhs,
+        Arith::Or => lhs | rhs,
+        Arith::Xor => lhs ^ rhs,
+    })
+}
+
+fn compare(op: Cmp, signed: bool, lhs: u32, rhs: u32) -> bool {
+    let order = if signed {
+        (lhs as i32).cmp(&(rhs as i32))
+    } else {
+        lhs.cmp(&rhs)
     };
+    match op {
+        Cmp::Eq => lhs == rhs,
+        Cmp::Ne => lhs != rhs,
+        Cmp::Lt => order.is_lt(),
+        Cmp::Le => order.is_le(),
+        Cmp::Gt => order.is_gt(),
+        Cmp::Ge => order.is_ge(),
+    }
+}
+
+fn checked_index(bits: u32, signed: bool, length: usize) -> Result<usize, String> {
+    if signed && (bits as i32) < 0 {
+        return Err("fixed array index is negative".to_string());
+    }
+    let index = bits as usize;
     if index >= length {
         return Err(format!("fixed array index {index} is out of bounds"));
     }
     Ok(index)
-}
-
-fn compare_unsigned(op: &BinaryOp, lhs: u32, rhs: u32) -> bool {
-    match op {
-        BinaryOp::Lt => lhs < rhs,
-        BinaryOp::Le => lhs <= rhs,
-        BinaryOp::Gt => lhs > rhs,
-        BinaryOp::Ge => lhs >= rhs,
-        _ => unreachable!("numeric comparison expected"),
-    }
-}
-
-fn compare_signed(op: &BinaryOp, lhs: i32, rhs: i32) -> bool {
-    match op {
-        BinaryOp::Lt => lhs < rhs,
-        BinaryOp::Le => lhs <= rhs,
-        BinaryOp::Gt => lhs > rhs,
-        BinaryOp::Ge => lhs >= rhs,
-        _ => unreachable!("numeric comparison expected"),
-    }
 }
 
 #[cfg(test)]

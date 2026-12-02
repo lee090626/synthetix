@@ -1,9 +1,6 @@
 //! Output uniqueness of declarative u32 contracts; does not prove totality.
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use axiom_parser::{Contract, DeclarationKind, SpecExpr, Type};
 use z3::{
@@ -11,7 +8,8 @@ use z3::{
     ast::{BV, Bool},
 };
 
-use super::{ensures_to_bool, model_inputs, preconditions_to_bool, spec_definedness};
+use super::{contract_inputs, ensures_to_bool, model_inputs, preconditions_to_bool};
+use crate::symbolic;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultUniqueness {
@@ -60,12 +58,11 @@ pub fn analyze_result_uniqueness(
         .collect();
     let first = BV::fresh_const("output", crate::bits());
     let second = BV::fresh_const("output", crate::bits());
-    let locals = HashMap::new();
     let solver = Solver::new();
     let requires_defined = contract
         .requires
         .iter()
-        .map(|expr| spec_definedness(expr, contract, &args, &first, &locals))
+        .map(|expr| symbolic::definedness(expr, &contract_inputs(contract, &args, &first), None))
         .collect::<Result<Vec<_>, _>>()?;
     solver.assert(Bool::and(&requires_defined).not());
     match check(&solver, started, timeout_ms) {
@@ -88,7 +85,11 @@ pub fn analyze_result_uniqueness(
     let mut ensures_defined = Vec::new();
     for output in [&first, &second] {
         for expr in &contract.ensures {
-            ensures_defined.push(spec_definedness(expr, contract, &args, output, &locals)?);
+            ensures_defined.push(symbolic::definedness(
+                expr,
+                &contract_inputs(contract, &args, output),
+                Some(&contract.return_type),
+            )?);
         }
     }
     solver.push();
