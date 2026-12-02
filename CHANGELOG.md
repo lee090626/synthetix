@@ -1,5 +1,17 @@
 # Changelog
 
+## 6.0.4 - 2026-12-02
+
+A patch release. The language syntax is unchanged, and one verifier bug is fixed.
+
+### Fixed
+
+- In `fn` implementations, a comparison or division with an `i32` operand whose left side is a `u32` literal (for example `5 < x` or `10 / x`, with `x: i32`) was computed as unsigned. These expressions now use signed semantics, matching the specification and the reference evaluator. A program that compares or divides an `i32` value with a literal on the left can verify differently than before.
+
+### Changed
+
+- The verifier's type checking and evaluation now share one typed module. Other programs keep the same results.
+
 ## 6.0.3 - 2026-12-02
 
 A patch release that changes only the VS Code extension's display name. The CLI, the npm package, and the language's syntax and verification rules are unchanged.

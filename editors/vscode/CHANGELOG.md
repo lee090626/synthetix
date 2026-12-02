@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.0.4 - 2026-12-02
+
+A patch release. The VS Code extension has no functional changes; the language's verifier fixes are listed in the main changelog.
+
+### Fixed
+
+- The language verifier now treats `i32` comparisons and divisions with a `u32` literal on the left as signed, as the specification does. See the main CHANGELOG for details.
+
 ## 6.0.3 - 2026-12-02
 
 A patch release that changes only the VS Code extension's display name. The CLI, the npm package, and the language's syntax and verification rules are unchanged.
