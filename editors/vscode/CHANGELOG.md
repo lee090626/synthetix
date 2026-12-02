@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.0.3 - 2026-12-02
+
+A patch release that changes only the VS Code extension's display name. The CLI, the npm package, and the language's syntax and verification rules are unchanged.
+
+### Changed
+
+- The VS Code extension's display name is now "Tenet". The extension ID (`synthetix-lang.synthetix-vscode`) is unchanged, so existing installs keep updating.
+
 ## 6.0.2 - 2026-12-01
 
 6.0.1 이후의 패치 릴리스입니다. 문법과 검증 규칙은 바뀌지 않았습니다.
