@@ -174,21 +174,6 @@ impl Project {
         self.verify_compositional_with_verified_summaries(linked, candidate, &summaries)
     }
 
-    pub fn verify_compositional_with_metrics(
-        &self,
-        linked: &LinkedContract,
-        candidate: &Expr,
-    ) -> Result<
-        (
-            axiom_verify::CompositionalProof,
-            axiom_verify::VerificationMetrics,
-        ),
-        String,
-    > {
-        let summaries = self.all_linked_summaries();
-        self.verify_compositional_with_verified_summaries_and_metrics(linked, candidate, &summaries)
-    }
-
     /// Verifies a source summary using only dependency summaries already accepted by the caller.
     pub fn verify_compositional_with_verified_summaries(
         &self,
@@ -199,23 +184,6 @@ impl Project {
         let summary = self.source_summary(linked)?;
         let callees = self.verified_callees(linked, verified_summaries)?;
         axiom_verify::verify_compositional(&summary.contract, candidate, &callees)
-    }
-
-    pub fn verify_compositional_with_verified_summaries_and_metrics(
-        &self,
-        linked: &LinkedContract,
-        candidate: &Expr,
-        verified_summaries: &HashMap<ContractId, Contract>,
-    ) -> Result<
-        (
-            axiom_verify::CompositionalProof,
-            axiom_verify::VerificationMetrics,
-        ),
-        String,
-    > {
-        let summary = self.source_summary(linked)?;
-        let callees = self.verified_callees(linked, verified_summaries)?;
-        axiom_verify::verify_compositional_with_metrics(&summary.contract, candidate, &callees)
     }
 
     fn source_summary(&self, linked: &LinkedContract) -> Result<&LinkedContract, String> {

@@ -1,6 +1,6 @@
 //! SMT verification for the initial u32 contract subset.
 
-use std::{collections::HashMap, time::Instant};
+use std::collections::HashMap;
 mod lower;
 mod symbolic;
 
@@ -116,61 +116,23 @@ pub enum PreconditionResult {
     SolverUnknown,
 }
 
-/// Optional timing and call-count data for benchmark runs. Normal verifier APIs
-/// do not collect it, so production verification does not pay the timing cost.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct VerificationMetrics {
-    pub precondition_check_invocations: usize,
-    pub precondition_translation_time_ns: u128,
-    pub solver_invocations: usize,
-    pub solver_time_ns: u128,
-}
-
-fn solver_check(solver: &Solver, metrics: &mut Option<&mut VerificationMetrics>) -> SatResult {
-    let check = || {
-        if int_check::proves_unsat(solver) {
-            SatResult::Unsat
-        } else {
-            solver.check()
-        }
-    };
-    let Some(metrics) = metrics.as_deref_mut() else {
-        return check();
-    };
-    let started = Instant::now();
-    let result = check();
-    metrics.solver_invocations += 1;
-    metrics.solver_time_ns += started.elapsed().as_nanos();
-    result
+fn solver_check(solver: &Solver) -> SatResult {
+    if int_check::proves_unsat(solver) {
+        SatResult::Unsat
+    } else {
+        solver.check()
+    }
 }
 
 /// Checks whether the conjunction of all `requires` clauses has at least one
 /// valid scalar input.
 pub fn check_preconditions(contract: &Contract) -> Result<PreconditionResult, String> {
-    check_preconditions_inner(contract, &mut None)
-}
-
-fn check_preconditions_inner(
-    contract: &Contract,
-    metrics: &mut Option<&mut VerificationMetrics>,
-) -> Result<PreconditionResult, String> {
     let _width = Width::of(contract);
-    if let Some(metrics) = metrics.as_deref_mut() {
-        metrics.precondition_check_invocations += 1;
-    }
-    let setup_started = metrics.as_ref().is_some().then(Instant::now);
     let args = symbolic_args(contract)?;
     let result = BV::new_const("__axiom_result", bits());
-    if let (Some(metrics), Some(started)) = (metrics.as_deref_mut(), setup_started) {
-        metrics.precondition_translation_time_ns += started.elapsed().as_nanos();
-    }
     for clause in &contract.requires {
-        let translation_started = metrics.as_ref().is_some().then(Instant::now);
         let defined_result =
             symbolic::definedness(clause, &contract_inputs(contract, &args, &result), None);
-        if let (Some(metrics), Some(started)) = (metrics.as_deref_mut(), translation_started) {
-            metrics.precondition_translation_time_ns += started.elapsed().as_nanos();
-        }
         let defined = defined_result?;
         require_defined_when(
             contract,
@@ -178,21 +140,16 @@ fn check_preconditions_inner(
             &Bool::from_bool(true),
             &defined,
             &[],
-            metrics,
             "requires clause",
         )?;
     }
-    let translation_started = metrics.as_ref().is_some().then(Instant::now);
     let requires_result = preconditions_to_bool(contract, &args, &result);
-    if let (Some(metrics), Some(started)) = (metrics.as_deref_mut(), translation_started) {
-        metrics.precondition_translation_time_ns += started.elapsed().as_nanos();
-    }
     let requires = requires_result?;
     let solver = Solver::new();
     constrain_bool_parameters(&solver, contract, &args);
     solver.assert(&requires);
 
-    match solver_check(&solver, metrics) {
+    match solver_check(&solver) {
         SatResult::Sat => Ok(PreconditionResult::Satisfiable),
         SatResult::Unsat => Ok(PreconditionResult::UnsatisfiablePrecondition),
         SatResult::Unknown => Ok(PreconditionResult::SolverUnknown),
@@ -357,21 +314,6 @@ pub fn rule_examples(contract: &Contract) -> Vec<(usize, Vec<u32>, u32)> {
 
 /// Checks syntax/type validity and whether the contract has any model.
 pub fn check_contract(contract: &Contract) -> Result<ContractCheck, String> {
-    check_contract_inner(contract, &mut None)
-}
-
-pub fn check_contract_with_metrics(
-    contract: &Contract,
-) -> Result<(ContractCheck, VerificationMetrics), String> {
-    let mut metrics = VerificationMetrics::default();
-    let result = check_contract_inner(contract, &mut Some(&mut metrics))?;
-    Ok((result, metrics))
-}
-
-fn check_contract_inner(
-    contract: &Contract,
-    metrics: &mut Option<&mut VerificationMetrics>,
-) -> Result<ContractCheck, String> {
     let _width = Width::of(contract);
     if let Err(error) = axiom_parser::validate(contract) {
         return Ok(ContractCheck::Invalid(error));
@@ -381,7 +323,7 @@ fn check_contract_inner(
         return Ok(ContractCheck::Valid);
     }
 
-    match check_preconditions_inner(contract, metrics) {
+    match check_preconditions(contract) {
         Err(error) => return Ok(ContractCheck::Invalid(error)),
         Ok(PreconditionResult::Satisfiable) => {}
         Ok(PreconditionResult::UnsatisfiablePrecondition) => {
@@ -413,7 +355,6 @@ fn check_contract_inner(
         &requires,
         &ensures_defined,
         &[],
-        metrics,
         "ensures clause",
     ) {
         return Ok(ContractCheck::Invalid(error));
@@ -423,13 +364,13 @@ fn check_contract_inner(
     constrain_bool_parameters(&solver, contract, &args);
     solver.assert(Bool::and(&[&requires, &ensures]));
 
-    match solver_check(&solver, metrics) {
+    match solver_check(&solver) {
         SatResult::Sat if contract.kind == axiom_parser::DeclarationKind::Function => {
             let candidate = match implementation_to_ami(contract) {
                 Ok(candidate) => candidate,
                 Err(error) => return Ok(ContractCheck::Invalid(error)),
             };
-            let proof = match verify_inner(contract, &candidate, metrics) {
+            let proof = match verify(contract, &candidate) {
                 Ok(proof) => proof,
                 Err(error) => return Ok(ContractCheck::Invalid(error)),
             };
@@ -479,25 +420,8 @@ pub fn implementation_to_ami(contract: &Contract) -> Result<Expr, String> {
 
 /// Proves that `candidate` satisfies every `ensures` clause under `requires`.
 pub fn verify(contract: &Contract, candidate: &Expr) -> Result<ProofResult, String> {
-    verify_inner(contract, candidate, &mut None)
-}
-
-pub fn verify_with_metrics(
-    contract: &Contract,
-    candidate: &Expr,
-) -> Result<(ProofResult, VerificationMetrics), String> {
-    let mut metrics = VerificationMetrics::default();
-    let result = verify_inner(contract, candidate, &mut Some(&mut metrics))?;
-    Ok((result, metrics))
-}
-
-fn verify_inner(
-    contract: &Contract,
-    candidate: &Expr,
-    metrics: &mut Option<&mut VerificationMetrics>,
-) -> Result<ProofResult, String> {
     let _width = Width::of(contract);
-    match check_preconditions_inner(contract, metrics)? {
+    match check_preconditions(contract)? {
         PreconditionResult::Satisfiable => {}
         PreconditionResult::UnsatisfiablePrecondition => {
             return Err(
@@ -524,7 +448,6 @@ fn verify_inner(
         &requires,
         &candidate_defined,
         &[],
-        metrics,
         "candidate",
     )?;
 
@@ -547,7 +470,6 @@ fn verify_inner(
         &requires,
         &ensures_defined,
         &[],
-        metrics,
         "ensures clause",
     )?;
 
@@ -557,7 +479,7 @@ fn verify_inner(
     let solver = Solver::new();
     constrain_bool_parameters(&solver, contract, &args);
     solver.assert(&violation);
-    match solver_check(&solver, metrics) {
+    match solver_check(&solver) {
         SatResult::Unsat => Ok(ProofResult::Verified),
         SatResult::Unknown => Ok(ProofResult::SolverUnknown),
         SatResult::Sat => {
@@ -637,25 +559,6 @@ pub fn verify_compositional(
     candidate: &Expr,
     callees: &HashMap<String, Contract>,
 ) -> Result<CompositionalProof, String> {
-    verify_compositional_inner(contract, candidate, callees, &mut None)
-}
-
-pub fn verify_compositional_with_metrics(
-    contract: &Contract,
-    candidate: &Expr,
-    callees: &HashMap<String, Contract>,
-) -> Result<(CompositionalProof, VerificationMetrics), String> {
-    let mut metrics = VerificationMetrics::default();
-    let proof = verify_compositional_inner(contract, candidate, callees, &mut Some(&mut metrics))?;
-    Ok((proof, metrics))
-}
-
-fn verify_compositional_inner(
-    contract: &Contract,
-    candidate: &Expr,
-    callees: &HashMap<String, Contract>,
-    metrics: &mut Option<&mut VerificationMetrics>,
-) -> Result<CompositionalProof, String> {
     let _width = Width::of(contract);
     if contract.ensures.is_empty() {
         return Err("contract must have at least one ensures clause".to_string());
@@ -690,7 +593,6 @@ fn verify_compositional_inner(
             &true_path,
             &Bool::and(&defined.iter().collect::<Vec<_>>()),
             &[],
-            metrics,
             "requires clause",
         )?;
         requires_values.push(checked.value);
@@ -704,12 +606,11 @@ fn verify_compositional_inner(
         &requires,
         &candidate_defined,
         &calls.constraints,
-        metrics,
         "candidate",
     )?;
     let caller_solver = solver_with_calls(contract, &args, &calls.constraints);
     caller_solver.assert(&requires);
-    match solver_check(&caller_solver, metrics) {
+    match solver_check(&caller_solver) {
         SatResult::Unsat => {
             return Err(
                 "UNSATISFIABLE_PRECONDITION: requires clauses are contradictory".to_string(),
@@ -745,7 +646,6 @@ fn verify_compositional_inner(
             &requires,
             &checked.defined,
             &calls.constraints,
-            metrics,
             "ensures clause",
         )?;
         ensures_values.push(checked.value);
@@ -757,7 +657,7 @@ fn verify_compositional_inner(
         let solver = solver_with_calls(contract, &args, &calls.constraints);
         solver.assert(&requires);
         solver.assert(&obligation.violation);
-        match solver_check(&solver, metrics) {
+        match solver_check(&solver) {
             SatResult::Sat => {
                 return Ok(CompositionalProof {
                     proof: None,
@@ -779,7 +679,7 @@ fn verify_compositional_inner(
 
     let solver = solver_with_calls(contract, &args, &calls.constraints);
     solver.assert(requires & ensures.not());
-    match solver_check(&solver, metrics) {
+    match solver_check(&solver) {
         SatResult::Unsat => Ok(CompositionalProof {
             proof: Some(ProofResult::Verified),
             diagnostic: None,
@@ -1235,7 +1135,6 @@ fn require_defined_when(
     assumption: &Bool,
     defined: &Bool,
     constraints: &[Bool],
-    metrics: &mut Option<&mut VerificationMetrics>,
     subject: &str,
 ) -> Result<(), String> {
     let solver = Solver::new();
@@ -1245,7 +1144,7 @@ fn require_defined_when(
     }
     let violation = Bool::and(&[assumption, &defined.not()]);
     solver.assert(&violation);
-    match solver_check(&solver, metrics) {
+    match solver_check(&solver) {
         SatResult::Unsat => Ok(()),
         SatResult::Sat => Err(format!(
             "{subject} is not defined for inputs {:?}: a `-` may go below 0, a `/` may divide by 0, or an unproven bounds, loop-invariant, or recursion-depth guard fails; add `need` lines or a condition",
