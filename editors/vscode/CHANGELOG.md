@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.0.5 - 2026-12-06
+
+A patch release. The VS Code extension has no functional changes. The release removes unused internal code from the language tools; see the main changelog for details.
+
 ## 6.0.4 - 2026-12-02
 
 A patch release. The VS Code extension has no functional changes; the language's verifier fixes are listed in the main changelog.

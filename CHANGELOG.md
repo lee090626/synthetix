@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.0.5 - 2026-12-06
+
+A patch release that removes internal code nothing used. The language's syntax and verification results, the CLI, and the npm package behave the same as in 6.0.4.
+
+### Removed
+
+- Internal Rust APIs that only tests called: the `synthesize_wasm` wrappers, JSON helpers on `ApplicationValue`, `EffectRequest::from_extern`, and the `VerificationResult` alias. These crates are not published, so no external code depends on them.
+- The internal metrics collection for synthesis and verification (solver call counts and timings). It was used only by tests and never shown by the CLI.
+
 ## 6.0.4 - 2026-12-02
 
 A patch release. The language syntax is unchanged, and one verifier bug is fixed.
