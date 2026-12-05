@@ -251,12 +251,8 @@ fn shared_callee_proofs_preserve_the_verification_boundary() {
     );
 
     let positive = linked(&project, "positive");
-    let (positive_proof, positive_metrics) = project
-        .verify_compositional_with_verified_summaries_and_metrics(
-            positive,
-            &Expr::Arg(0),
-            &HashMap::new(),
-        )
+    let positive_proof = project
+        .verify_compositional_with_verified_summaries(positive, &Expr::Arg(0), &HashMap::new())
         .unwrap();
     let mut z3_classes = BTreeMap::new();
     z3_classes.insert(
@@ -269,20 +265,16 @@ fn shared_callee_proofs_preserve_the_verification_boundary() {
             .to_string(),
     );
     assert_case(
-        "shared_callee_proof_and_metrics",
-        json!({"proof": "VERIFIED", "solver_invocations_positive": true, "solver_invocations": positive_metrics.solver_invocations}),
-        json!({"proof": positive_proof.proof.as_ref().map(|proof| proof.status_name()), "solver_invocations_positive": positive_metrics.solver_invocations > 0, "solver_invocations": positive_metrics.solver_invocations}),
+        "shared_callee_proof",
+        json!({"proof": "VERIFIED"}),
+        json!({"proof": positive_proof.proof.as_ref().map(|proof| proof.status_name())}),
     );
     let mut verified = HashMap::from([(id(positive), positive.contract.clone())]);
 
     for name in ["alpha", "beta"] {
         let caller = linked(&project, name);
-        let (proof, metrics) = project
-            .verify_compositional_with_verified_summaries_and_metrics(
-                caller,
-                &Expr::Arg(0),
-                &verified,
-            )
+        let proof = project
+            .verify_compositional_with_verified_summaries(caller, &Expr::Arg(0), &verified)
             .unwrap();
         let source_summary = project.verification_summary(&id(caller)).unwrap();
         let nested_requires_call_count = source_summary
@@ -308,10 +300,9 @@ fn shared_callee_proofs_preserve_the_verification_boundary() {
         );
         assert_case(
             &format!("sibling_{name}_compositional_proof"),
-            json!({"proof": "VERIFIED", "solver_invocations_positive": true, "nested_requires_call_count": if name == "alpha" { nested_requires_call_count } else { 0 }}),
+            json!({"proof": "VERIFIED", "nested_requires_call_count": if name == "alpha" { nested_requires_call_count } else { 0 }}),
             json!({
                 "proof": proof.proof.as_ref().map(|proof| proof.status_name()),
-                "solver_invocations_positive": metrics.solver_invocations > 0,
                 "nested_requires_call_count": nested_requires_call_count,
             }),
         );
@@ -321,12 +312,8 @@ fn shared_callee_proofs_preserve_the_verification_boundary() {
     }
 
     let unsafe_root = linked(&project, "unsafe_root");
-    let (unsafe_proof, unsafe_metrics) = project
-        .verify_compositional_with_verified_summaries_and_metrics(
-            unsafe_root,
-            &Expr::Arg(0),
-            &verified,
-        )
+    let unsafe_proof = project
+        .verify_compositional_with_verified_summaries(unsafe_root, &Expr::Arg(0), &verified)
         .unwrap();
     let diagnostic = unsafe_proof.diagnostic.as_ref().map(|diagnostic| match diagnostic {
         axiom_verify::Diagnostic::CallPreconditionViolation { callee, span } => {
@@ -351,17 +338,13 @@ fn shared_callee_proofs_preserve_the_verification_boundary() {
     );
     assert_case(
         "unsatisfied_call_site_precondition_source_location",
-        json!({"proof": null, "diagnostic": {"kind": "CALL_PRECONDITION_VIOLATION", "callee": "positive", "line": 3}, "solver_invocations_positive": true}),
-        json!({"proof": unsafe_proof.proof.as_ref().map(|proof| proof.status_name()), "diagnostic": diagnostic, "solver_invocations_positive": unsafe_metrics.solver_invocations > 0}),
+        json!({"proof": null, "diagnostic": {"kind": "CALL_PRECONDITION_VIOLATION", "callee": "positive", "line": 3}}),
+        json!({"proof": unsafe_proof.proof.as_ref().map(|proof| proof.status_name()), "diagnostic": diagnostic}),
     );
 
     let liar = linked(&project, "liar");
-    let (liar_proof, liar_metrics) = project
-        .verify_compositional_with_verified_summaries_and_metrics(
-            liar,
-            &Expr::Arg(0),
-            &HashMap::new(),
-        )
+    let liar_proof = project
+        .verify_compositional_with_verified_summaries(liar, &Expr::Arg(0), &HashMap::new())
         .unwrap();
     z3_classes.insert(
         "liar".to_string(),
@@ -374,16 +357,12 @@ fn shared_callee_proofs_preserve_the_verification_boundary() {
     );
     assert_case(
         "failed_callee_counterexample",
-        json!({"proof": "COUNTEREXAMPLE", "solver_invocations_positive": true}),
-        json!({"proof": liar_proof.proof.as_ref().map(|proof| proof.status_name()), "solver_invocations_positive": liar_metrics.solver_invocations > 0}),
+        json!({"proof": "COUNTEREXAMPLE"}),
+        json!({"proof": liar_proof.proof.as_ref().map(|proof| proof.status_name())}),
     );
     let dependent = linked(&project, "depends_on_failed");
     let forwarding_error = project
-        .verify_compositional_with_verified_summaries_and_metrics(
-            dependent,
-            &Expr::Arg(0),
-            &verified,
-        )
+        .verify_compositional_with_verified_summaries(dependent, &Expr::Arg(0), &verified)
         .unwrap_err();
     assert_case(
         "failed_summary_not_forwarded",

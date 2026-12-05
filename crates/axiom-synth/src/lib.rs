@@ -74,42 +74,6 @@ impl SynthesisResult {
     }
 }
 
-/// Optional search and solver counters for benchmark runs. Normal synthesis
-/// APIs keep their existing uninstrumented path.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SynthesisMetrics {
-    pub candidate_count: usize,
-    pub generated_candidate_count: usize,
-    pub rejected_candidate_count: usize,
-    pub synthesis_iterations: usize,
-    pub search_batches: usize,
-    pub counterexample_count: usize,
-    pub initial_sample_count: usize,
-    pub peak_sample_count: usize,
-    pub candidate_generation_time_ns: u128,
-    pub sample_generation_time_ns: u128,
-    pub typed_filter_time_ns: u128,
-    pub resource_estimation_time_ns: u128,
-    pub candidate_sort_time_ns: u128,
-    pub sample_evaluation_time_ns: u128,
-    pub total_synthesis_time_ns: u128,
-    pub other_search_residual_time_ns: u128,
-    pub precondition_check_invocations: usize,
-    pub precondition_translation_time_ns: u128,
-    pub solver_invocations: usize,
-    pub solver_time_ns: u128,
-    pub peak_resource_estimate_bytes: usize,
-}
-
-impl SynthesisMetrics {
-    fn merge_verification(&mut self, metrics: axiom_verify::VerificationMetrics) {
-        self.precondition_check_invocations += metrics.precondition_check_invocations;
-        self.precondition_translation_time_ns += metrics.precondition_translation_time_ns;
-        self.solver_invocations += metrics.solver_invocations;
-        self.solver_time_ns += metrics.solver_time_ns;
-    }
-}
-
 /// Finds the first verified candidate in the bounded search space.
 pub fn synthesize(contract: &Contract) -> Result<Expr, String> {
     synthesize_with_options(contract, SynthesisOptions::default())
@@ -120,27 +84,13 @@ pub fn synthesize_result_with_options(
     contract: &Contract,
     options: SynthesisOptions,
 ) -> Result<SynthesisResult, String> {
-    synthesize_result_inner(contract, options, &mut None)
-}
-
-fn synthesize_result_inner(
-    contract: &Contract,
-    options: SynthesisOptions,
-    metrics: &mut Option<&mut SynthesisMetrics>,
-) -> Result<SynthesisResult, String> {
     if contract.kind == DeclarationKind::Extern {
         return Err(
             "EXTERN_OUTSIDE_VERIFICATION_BOUNDARY: extern declarations require a runtime adapter"
                 .to_string(),
         );
     }
-    let contract_check = if let Some(metrics) = metrics.as_deref_mut() {
-        let (result, solver_metrics) = axiom_verify::check_contract_with_metrics(contract)?;
-        metrics.merge_verification(solver_metrics);
-        result
-    } else {
-        check_contract(contract)?
-    };
+    let contract_check = check_contract(contract)?;
     match contract_check {
         ContractCheck::Valid => {}
         ContractCheck::Invalid(error) => return Err(format!("INVALID: {error}")),
@@ -170,7 +120,7 @@ fn synthesize_result_inner(
         let Some(candidate) = candidate_from_contract(contract)? else {
             return Err("a rule `with big numbers` needs a `result ==` answer".to_string());
         };
-        return Ok(match verify_for_search(contract, &candidate, metrics)? {
+        return Ok(match verify(contract, &candidate)? {
             ProofResult::Verified => SynthesisResult::Found {
                 candidate,
                 diagnostic: None,
@@ -182,7 +132,7 @@ fn synthesize_result_inner(
             },
         });
     }
-    search_with_options(contract, options, metrics, PreconditionsSatisfiable)
+    search_with_options(contract, options, PreconditionsSatisfiable)
 }
 
 /// Finds the cheapest verified candidate within the configured bounded search.
@@ -199,7 +149,6 @@ pub fn synthesize_with_options(
 fn search_with_options(
     contract: &Contract,
     options: SynthesisOptions,
-    metrics: &mut Option<&mut SynthesisMetrics>,
     _preconditions_satisfiable: PreconditionsSatisfiable,
 ) -> Result<SynthesisResult, String> {
     let (_, argument_count) = axiom_parser::verified_abi_layout(&contract.params)?;
@@ -225,7 +174,6 @@ fn search_with_options(
     let sample_limit = options
         .max_candidates
         .min((options.max_memory_bytes / 4) / bytes_per_sample);
-    let sample_started = metrics.as_ref().is_some().then(Instant::now);
     let mut cegis = match CegisState::new(contract, sample_limit, started, options.timeout) {
         Ok(state) => state,
         Err(SampleError::Timeout) => {
@@ -240,7 +188,6 @@ fn search_with_options(
                     options,
                     0,
                     resource_fallback_candidates(contract),
-                    &mut *metrics,
                 )?
             {
                 return Ok(SynthesisResult::Found {
@@ -255,21 +202,11 @@ fn search_with_options(
             });
         }
     };
-    if let (Some(metrics), Some(sample_started)) = (metrics.as_deref_mut(), sample_started) {
-        metrics.sample_generation_time_ns += sample_started.elapsed().as_nanos();
-        metrics.initial_sample_count = cegis.samples.len();
-        metrics.peak_sample_count = cegis.samples.len();
-        metrics.peak_resource_estimate_bytes = cegis.samples.len().saturating_mul(bytes_per_sample);
-    }
-    let sample_evaluation_started = metrics.as_ref().is_some().then(Instant::now);
     let cache_result = if should_cache_requirements(contract, options.timeout) {
         cegis.cache_requirements(&clauses, started, options.timeout)
     } else {
         Ok(())
     };
-    if let (Some(metrics), Some(started)) = (metrics.as_deref_mut(), sample_evaluation_started) {
-        metrics.sample_evaluation_time_ns += started.elapsed().as_nanos();
-    }
     if let Err(error) = cache_result {
         return Ok(sample_error_result(error, checked));
     }
@@ -282,39 +219,21 @@ fn search_with_options(
         .min(options.max_memory_bytes / (std::mem::size_of::<Expr>().saturating_mul(32).max(1)));
 
     if let Some(candidate) = candidate_from_contract(contract)? {
-        if let Some(metrics) = metrics.as_deref_mut() {
-            metrics.generated_candidate_count += 1;
-        }
         // No sample filter: samples outside `requires` (a zero divisor) would
         // reject an answer the proof accepts.
-        if let Some(metrics) = metrics.as_deref_mut() {
-            metrics.synthesis_iterations += 1;
-        }
-        match verify_for_search(contract, &candidate, metrics)? {
+        match verify(contract, &candidate)? {
             ProofResult::Verified => {
                 written_cost = Some(axiom_wasm::instruction_cost(&candidate));
                 written_is_first = true;
                 first_verified = Some(candidate);
             }
             ProofResult::Counterexample(values) => {
-                if let Some(metrics) = metrics.as_deref_mut() {
-                    metrics.counterexample_count += 1;
-                    metrics.rejected_candidate_count += 1;
-                    metrics.peak_sample_count =
-                        metrics.peak_sample_count.max(cegis.samples.len() + 1);
-                }
-                let sample_eval_started = metrics.as_ref().is_some().then(Instant::now);
                 let observe = cegis.observe(
                     &clauses,
                     values.iter().map(|value| *value as u32).collect(),
                     started,
                     options.timeout,
                 );
-                if let (Some(metrics), Some(started)) =
-                    (metrics.as_deref_mut(), sample_eval_started)
-                {
-                    metrics.sample_evaluation_time_ns += started.elapsed().as_nanos();
-                }
                 match observe {
                     Ok(true) => {}
                     Ok(false) => {
@@ -334,7 +253,6 @@ fn search_with_options(
 
     let mut generation_truncated = generation_limit == 0;
     for batch_index in 0..6 {
-        let generation_started = metrics.as_ref().is_some().then(Instant::now);
         let mut candidates = match batch_index {
             0 => base_candidates(argument_count, generation_limit, started, options.timeout),
             1 => depth_one_candidates(argument_count, generation_limit, started, options.timeout),
@@ -373,13 +291,6 @@ fn search_with_options(
             reads.extend(candidates);
             candidates = dedupe_and_cap(reads, generation_limit);
         }
-        if let (Some(metrics), Some(generation_started)) =
-            (metrics.as_deref_mut(), generation_started)
-        {
-            metrics.search_batches += 1;
-            metrics.generated_candidate_count += candidates.len();
-            metrics.candidate_generation_time_ns += generation_started.elapsed().as_nanos();
-        }
         generation_truncated |= generation_limit > 0 && candidates.len() >= generation_limit;
         if timed_out(started, options.timeout) {
             if let Some(candidate) = first_verified.clone() {
@@ -393,29 +304,11 @@ fn search_with_options(
                 candidates_checked: checked,
             });
         }
-        let generated_count = candidates.len();
-        let typed_started = metrics.as_ref().is_some().then(Instant::now);
         let mut candidates = typed_candidates(candidates, contract);
-        if let (Some(metrics), Some(started)) = (metrics.as_deref_mut(), typed_started) {
-            metrics.typed_filter_time_ns += started.elapsed().as_nanos();
-        }
-        if let Some(metrics) = metrics.as_deref_mut() {
-            metrics.rejected_candidate_count += generated_count - candidates.len();
-        }
-        let estimate_started = metrics.as_ref().is_some().then(Instant::now);
         let estimated_memory = candidates
             .iter()
             .map(estimated_candidate_bytes)
             .sum::<usize>();
-        if let Some(metrics) = metrics.as_deref_mut() {
-            if let Some(started) = estimate_started {
-                metrics.resource_estimation_time_ns += started.elapsed().as_nanos();
-            }
-            let sample_bytes = cegis.samples.len().saturating_mul(bytes_per_sample);
-            metrics.peak_resource_estimate_bytes = metrics
-                .peak_resource_estimate_bytes
-                .max(sample_bytes.saturating_add(estimated_memory));
-        }
         if estimated_memory > options.max_memory_bytes {
             return Ok(SynthesisResult::ResourceLimit {
                 candidates_checked: checked,
@@ -424,11 +317,7 @@ fn search_with_options(
         }
         // Stable generation order is deterministic and preserves the existing
         // preference for cheaper source-shaped candidates on equal-cost ties.
-        let sort_started = metrics.as_ref().is_some().then(Instant::now);
         candidates.sort_by_key(axiom_wasm::instruction_cost);
-        if let (Some(metrics), Some(started)) = (metrics.as_deref_mut(), sort_started) {
-            metrics.candidate_sort_time_ns += started.elapsed().as_nanos();
-        }
 
         for candidate in candidates {
             // Sorted by cost: nothing after this beats the written answer.
@@ -460,22 +349,12 @@ fn search_with_options(
                     limit: options.max_candidates,
                 });
             }
-            let sample_eval_started = metrics.as_ref().is_some().then(Instant::now);
             let matches_samples = cegis.matches(&clauses, &candidate);
-            if let (Some(metrics), Some(started)) = (metrics.as_deref_mut(), sample_eval_started) {
-                metrics.sample_evaluation_time_ns += started.elapsed().as_nanos();
-            }
             if !matches_samples {
-                if let Some(metrics) = metrics.as_deref_mut() {
-                    metrics.rejected_candidate_count += 1;
-                }
                 continue;
             }
             checked += 1;
-            if let Some(metrics) = metrics.as_deref_mut() {
-                metrics.synthesis_iterations += 1;
-            }
-            match verify_for_search(contract, &candidate, metrics)? {
+            match verify(contract, &candidate)? {
                 ProofResult::Verified => {
                     if std::mem::take(&mut written_is_first) {
                         // At most the written answer's cost and found first: it
@@ -494,24 +373,12 @@ fn search_with_options(
                     }
                 }
                 ProofResult::Counterexample(values) => {
-                    if let Some(metrics) = metrics.as_deref_mut() {
-                        metrics.counterexample_count += 1;
-                        metrics.rejected_candidate_count += 1;
-                        metrics.peak_sample_count =
-                            metrics.peak_sample_count.max(cegis.samples.len() + 1);
-                    }
-                    let sample_eval_started = metrics.as_ref().is_some().then(Instant::now);
                     let observe = cegis.observe(
                         &clauses,
                         values.iter().map(|value| *value as u32).collect(),
                         started,
                         options.timeout,
                     );
-                    if let (Some(metrics), Some(started)) =
-                        (metrics.as_deref_mut(), sample_eval_started)
-                    {
-                        metrics.sample_evaluation_time_ns += started.elapsed().as_nanos();
-                    }
                     match observe {
                         Ok(true) => {}
                         Ok(false) => {
@@ -544,7 +411,6 @@ fn search_with_options(
             options,
             checked,
             resource_fallback_candidates(contract),
-            &mut *metrics,
         )? {
             return Ok(SynthesisResult::Found {
                 candidate,
@@ -562,20 +428,6 @@ fn search_with_options(
         candidates_checked: checked,
         last_counterexample: cegis.last_counterexample,
     })
-}
-
-fn verify_for_search(
-    contract: &Contract,
-    candidate: &Expr,
-    metrics: &mut Option<&mut SynthesisMetrics>,
-) -> Result<ProofResult, String> {
-    if let Some(metrics) = metrics.as_deref_mut() {
-        let (result, solver_metrics) = axiom_verify::verify_with_metrics(contract, candidate)?;
-        metrics.merge_verification(solver_metrics);
-        Ok(result)
-    } else {
-        verify(contract, candidate)
-    }
 }
 
 fn resource_fallback_candidates(contract: &Contract) -> Vec<Expr> {
@@ -599,33 +451,19 @@ fn verify_resource_fallback_candidates(
     options: SynthesisOptions,
     already_checked: usize,
     candidates: Vec<Expr>,
-    metrics: &mut Option<&mut SynthesisMetrics>,
 ) -> Result<Option<(Expr, usize)>, String> {
     let mut checked = 0usize;
     for candidate in candidates {
         let candidate_bytes = estimated_candidate_bytes(&candidate);
-        if let Some(metrics) = metrics.as_deref_mut() {
-            metrics.generated_candidate_count += 1;
-            metrics.peak_resource_estimate_bytes =
-                metrics.peak_resource_estimate_bytes.max(candidate_bytes);
-        }
         if already_checked.saturating_add(checked) >= options.max_candidates
             || candidate_bytes > options.max_memory_bytes
         {
             continue;
         }
-        if let Some(metrics) = metrics.as_deref_mut() {
-            metrics.synthesis_iterations += 1;
-        }
         checked += 1;
-        match verify_for_search(contract, &candidate, metrics)? {
+        match verify(contract, &candidate)? {
             ProofResult::Verified => return Ok(Some((candidate, checked))),
-            ProofResult::Counterexample(_) => {
-                if let Some(metrics) = metrics.as_deref_mut() {
-                    metrics.counterexample_count += 1;
-                    metrics.rejected_candidate_count += 1;
-                }
-            }
+            ProofResult::Counterexample(_) => {}
             ProofResult::SolverUnknown => {
                 return Err("SOLVER_UNKNOWN: SMT solver returned unknown".to_string());
             }
