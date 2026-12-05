@@ -853,25 +853,9 @@ fn should_cache_requirements(contract: &Contract, timeout: Option<Duration>) -> 
 
 /// Synthesizes a candidate and lowers the verified result to WebAssembly.
 pub fn synthesize_wasm(contract: &Contract) -> Result<(Expr, Vec<u8>), String> {
-    synthesize_wasm_with_options(contract, SynthesisOptions::default())
-}
-
-/// Synthesizes a candidate and lowers it using explicit search limits.
-pub fn synthesize_wasm_with_options(
-    contract: &Contract,
-    options: SynthesisOptions,
-) -> Result<(Expr, Vec<u8>), String> {
-    let (candidate, module, _) = synthesize_wasm_with_diagnostic(contract, options)?;
+    let (candidate, module, _, _) =
+        synthesize_wasm_with_metrics(contract, SynthesisOptions::default())?;
     Ok((candidate, module))
-}
-
-/// Synthesizes and lowers a candidate while preserving search diagnostics.
-pub fn synthesize_wasm_with_diagnostic(
-    contract: &Contract,
-    options: SynthesisOptions,
-) -> Result<(Expr, Vec<u8>, Option<axiom_verify::Diagnostic>), String> {
-    let (candidate, module, diagnostic, _) = synthesize_wasm_with_metrics(contract, options)?;
-    Ok((candidate, module, diagnostic))
 }
 
 /// Synthesizes and lowers a candidate with the bounded-search count.
