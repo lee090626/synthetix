@@ -5,10 +5,8 @@ use std::{collections::BTreeMap, fmt};
 use axiom_parser::{Contract, DeclarationKind, Type};
 use axiom_synth::{SynthesisOptions, SynthesisResult};
 use axiom_verify::{ContractCheck, ProofResult, check_contract, verify};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplicationValue {
     Integer(i128),
     Boolean(bool),
@@ -70,16 +68,6 @@ impl ApplicationValue {
             value => Err(ApplicationDataError::NotScalar(value.kind())),
         }
     }
-
-    pub fn to_json(&self) -> Result<String, ApplicationDataError> {
-        serde_json::to_string(self)
-            .map_err(|error| ApplicationDataError::Serialization(error.to_string()))
-    }
-
-    pub fn from_json(json: &str) -> Result<Self, ApplicationDataError> {
-        serde_json::from_str(json)
-            .map_err(|error| ApplicationDataError::Serialization(error.to_string()))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +77,6 @@ pub enum ApplicationDataError {
     NotList(&'static str),
     IndexOutOfBounds { index: usize, len: usize },
     NotScalar(&'static str),
-    Serialization(String),
 }
 
 impl fmt::Display for ApplicationDataError {
@@ -104,7 +91,6 @@ impl fmt::Display for ApplicationDataError {
             Self::NotScalar(received) => {
                 write!(f, "application {received} value is not a verified scalar")
             }
-            Self::Serialization(message) => write!(f, "application value JSON error: {message}"),
         }
     }
 }
@@ -199,7 +185,6 @@ impl fmt::Display for CompileError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundaryError {
-    NotExternDeclaration(String),
     InputCount {
         expected: usize,
         received: usize,
@@ -225,9 +210,6 @@ pub enum BoundaryError {
 impl fmt::Display for BoundaryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotExternDeclaration(name) => {
-                write!(f, "{name} is not an extern declaration")
-            }
             Self::InputCount { expected, received } => {
                 write!(
                     f,
@@ -333,7 +315,6 @@ impl ApplicationCall {
 pub struct EffectRequest {
     pub name: String,
     pub inputs: Vec<ApplicationValue>,
-    pub response_type: Option<Type>,
 }
 
 impl EffectRequest {
@@ -341,33 +322,7 @@ impl EffectRequest {
         Self {
             name: name.into(),
             inputs,
-            response_type: None,
         }
-    }
-
-    pub fn from_extern(
-        declaration: &Contract,
-        inputs: Vec<ApplicationValue>,
-    ) -> Result<Self, BoundaryError> {
-        if declaration.kind != DeclarationKind::Extern {
-            return Err(BoundaryError::NotExternDeclaration(
-                declaration.name.clone(),
-            ));
-        }
-        if inputs.len() != declaration.params.len() {
-            return Err(BoundaryError::InputCount {
-                expected: declaration.params.len(),
-                received: inputs.len(),
-            });
-        }
-        for (index, (input, parameter)) in inputs.iter().zip(&declaration.params).enumerate() {
-            lower_input(input, &parameter.ty, index)?;
-        }
-        Ok(Self {
-            name: declaration.name.clone(),
-            inputs,
-            response_type: Some(declaration.return_type.clone()),
-        })
     }
 
     pub fn dispatch_without_adapter(self) -> Result<ApplicationValue, BoundaryFailure> {
@@ -492,31 +447,6 @@ mod tests {
             assert!(matches!(
                 ApplicationCall::new(verified.clone(), &[value]),
                 Err(BoundaryError::ValueTypeMismatch { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn application_data_round_trips_and_rejects_malformed_json() {
-        let value = ApplicationValue::List(vec![
-            ApplicationValue::Text("할 일".into()),
-            ApplicationValue::Record(BTreeMap::from([
-                ("done".into(), ApplicationValue::Boolean(true)),
-                ("count".into(), ApplicationValue::Integer(3)),
-            ])),
-        ]);
-        let serialized = value.to_json().unwrap();
-        assert_eq!(ApplicationValue::from_json(&serialized).unwrap(), value);
-
-        for malformed in [
-            "",
-            "{",
-            r#"{"kind":"unknown","value":0}"#,
-            r#"{"kind":"integer","value":"not an integer"}"#,
-        ] {
-            assert!(matches!(
-                ApplicationValue::from_json(malformed),
-                Err(ApplicationDataError::Serialization(_))
             ));
         }
     }
@@ -660,30 +590,6 @@ mod tests {
         assert!(matches!(
             VerifiedComputation::synthesize(&external),
             Err(CompileError::ExternalBoundary)
-        ));
-    }
-
-    #[test]
-    fn extern_signature_builds_a_typed_application_effect_request() {
-        let external = parse("extern fn read_count(key: u32) -> i32;").unwrap();
-        let request =
-            EffectRequest::from_extern(&external, vec![ApplicationValue::Integer(7)]).unwrap();
-        assert_eq!(request.name, "read_count");
-        assert_eq!(request.response_type, Some(Type::I32));
-
-        assert!(matches!(
-            EffectRequest::from_extern(&external, vec![ApplicationValue::Boolean(true)]),
-            Err(BoundaryError::ValueTypeMismatch { .. })
-        ));
-        assert!(matches!(
-            EffectRequest::from_extern(&external, vec![]),
-            Err(BoundaryError::InputCount { .. })
-        ));
-        let contract =
-            parse("contract identity(key: u32) -> u32 { ensures result == key; }").unwrap();
-        assert!(matches!(
-            EffectRequest::from_extern(&contract, vec![ApplicationValue::Integer(7)]),
-            Err(BoundaryError::NotExternDeclaration(_))
         ));
     }
 }

@@ -129,8 +129,8 @@ application cause.
 
 ## v5.3 Application Data
 
-`ApplicationValue` represents integer, boolean, text, list, and record data and
-uses a tagged JSON form for serialization. `list_item` and `record_field` make
+`ApplicationValue` represents integer, boolean, text, list, and record data.
+`list_item` and `record_field` make
 extraction explicit; `verified_scalar` accepts only integer or boolean values.
 `ApplicationCall` then checks the extracted scalar against the contract's
 declared type and range before lowering it to WASM. Scalar results are lifted
@@ -140,8 +140,7 @@ verified core as collections.
 The v3 Todo project keeps its text draft and list of record values in
 application state. Its `done` field is explicitly supplied as a boolean to the
 verified `toggle` contract, and the WASM result updates the record and rendered
-list. Serialization round-trip and malformed JSON are checked separately from
-contract verification.
+list.
 
 ## v5.4 Persistence Boundary
 

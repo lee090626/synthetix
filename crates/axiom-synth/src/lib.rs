@@ -123,32 +123,6 @@ pub fn synthesize_result_with_options(
     synthesize_result_inner(contract, options, &mut None)
 }
 
-/// Runs the same bounded search as `synthesize_result_with_options` and also
-/// collects counters for benchmark reporting.
-pub fn synthesize_result_with_metrics(
-    contract: &Contract,
-    options: SynthesisOptions,
-) -> Result<(SynthesisResult, SynthesisMetrics), String> {
-    let mut metrics = SynthesisMetrics::default();
-    let started = Instant::now();
-    let result = synthesize_result_inner(contract, options, &mut Some(&mut metrics))?;
-    metrics.total_synthesis_time_ns = started.elapsed().as_nanos();
-    let measured_phases = metrics
-        .sample_generation_time_ns
-        .saturating_add(metrics.candidate_generation_time_ns)
-        .saturating_add(metrics.typed_filter_time_ns)
-        .saturating_add(metrics.resource_estimation_time_ns)
-        .saturating_add(metrics.candidate_sort_time_ns)
-        .saturating_add(metrics.sample_evaluation_time_ns)
-        .saturating_add(metrics.solver_time_ns);
-    metrics.other_search_residual_time_ns = metrics
-        .total_synthesis_time_ns
-        .checked_sub(measured_phases)
-        .ok_or_else(|| "synthesis phase timings overlap or exceed total time".to_string())?;
-    metrics.candidate_count = metrics.synthesis_iterations;
-    Ok((result, metrics))
-}
-
 fn synthesize_result_inner(
     contract: &Contract,
     options: SynthesisOptions,
@@ -849,13 +823,6 @@ fn sample_error_result(error: SampleError, candidates_checked: usize) -> Synthes
 
 fn should_cache_requirements(contract: &Contract, timeout: Option<Duration>) -> bool {
     timeout.is_none() && requirements_are_candidate_independent(contract)
-}
-
-/// Synthesizes a candidate and lowers the verified result to WebAssembly.
-pub fn synthesize_wasm(contract: &Contract) -> Result<(Expr, Vec<u8>), String> {
-    let (candidate, module, _, _) =
-        synthesize_wasm_with_metrics(contract, SynthesisOptions::default())?;
-    Ok((candidate, module))
 }
 
 /// Synthesizes and lowers a candidate with the bounded-search count.
@@ -1720,7 +1687,8 @@ mod tests {
     #[test]
     fn completes_mul8_pipeline() {
         let contract = parse(include_str!("../../../tests/legacy/basics/mul8.ax")).unwrap();
-        let (candidate, module) = synthesize_wasm(&contract).unwrap();
+        let (candidate, module, _, _) =
+            synthesize_wasm_with_metrics(&contract, SynthesisOptions::default()).unwrap();
 
         assert_eq!(
             candidate,
@@ -1734,21 +1702,6 @@ mod tests {
         let contract = parse("contract identity(x: u32) -> u32 { ensures result == x; }").unwrap();
 
         assert_eq!(synthesize(&contract).unwrap(), Expr::Arg(0));
-    }
-
-    #[test]
-    fn metrics_keep_candidate_precondition_proofs_after_preflight_reuse() {
-        let contract = parse("contract identity(x: u32) -> u32 { ensures result == x; }").unwrap();
-
-        let (result, metrics) =
-            synthesize_result_with_metrics(&contract, SynthesisOptions::default()).unwrap();
-
-        assert!(matches!(result, SynthesisResult::Found { .. }));
-        assert!(metrics.synthesis_iterations > 0);
-        assert_eq!(
-            metrics.precondition_check_invocations,
-            1 + metrics.synthesis_iterations
-        );
     }
 
     #[test]
@@ -1803,15 +1756,11 @@ mod tests {
 
         for (source, cases) in cases {
             let contract = parse(source).unwrap();
-            let (result, metrics) =
-                synthesize_result_with_metrics(&contract, SynthesisOptions::default()).unwrap();
+            let result =
+                synthesize_result_with_options(&contract, SynthesisOptions::default()).unwrap();
             let SynthesisResult::Found { candidate, .. } = result else {
                 panic!("expected a verified resource fallback for {source}, got {result:?}");
             };
-            assert_eq!(metrics.candidate_count, 1);
-            assert_eq!(metrics.synthesis_iterations, 1);
-            assert!(metrics.generated_candidate_count > 0);
-            assert!(metrics.solver_invocations > 0);
             assert_eq!(
                 verify(&contract, &candidate).unwrap(),
                 ProofResult::Verified
@@ -1972,7 +1921,7 @@ mod tests {
         )
         .unwrap();
 
-        let (result, metrics) = synthesize_result_with_metrics(
+        let result = synthesize_result_with_options(
             &contract,
             SynthesisOptions {
                 max_candidates: 100,
@@ -1989,16 +1938,12 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(metrics.initial_sample_count, 0);
-        assert_eq!(metrics.peak_sample_count, 0);
-        assert_eq!(metrics.candidate_count, 1);
-        assert!(metrics.solver_invocations > 0);
 
         let invalid = parse(
             "contract invalid(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> u32 { ensures result == a; ensures result == a +% 1; }",
         )
         .unwrap();
-        let error = synthesize_result_with_metrics(
+        let error = synthesize_result_with_options(
             &invalid,
             SynthesisOptions {
                 max_candidates: 100,
@@ -2269,7 +2214,8 @@ mod tests {
     #[test]
     fn synthesizes_and_runs_conditional_contract() {
         let contract = parse(include_str!("../../../tests/legacy/friendly/easy_min.ax")).unwrap();
-        let (candidate, module) = synthesize_wasm(&contract).unwrap();
+        let (candidate, module, _, _) =
+            synthesize_wasm_with_metrics(&contract, SynthesisOptions::default()).unwrap();
 
         assert_eq!(candidate.eval(&[2, 5]), 2);
         assert_eq!(candidate.eval(&[8, 5]), 5);
@@ -2280,7 +2226,8 @@ mod tests {
     #[test]
     fn synthesizes_signed_conditional_contract() {
         let contract = parse(include_str!("../../../tests/legacy/basics/signed_min.ax")).unwrap();
-        let (candidate, module) = synthesize_wasm(&contract).unwrap();
+        let (candidate, module, _, _) =
+            synthesize_wasm_with_metrics(&contract, SynthesisOptions::default()).unwrap();
 
         assert_eq!(candidate.eval(&[u32::MAX, 1]), u32::MAX);
         assert_eq!(candidate.eval(&[1, u32::MAX]), u32::MAX);
@@ -2307,7 +2254,8 @@ mod tests {
         let contract =
             parse("program is_ready(value: number) -> bool { gives answer equals value > 0; }")
                 .unwrap();
-        let (candidate, module) = synthesize_wasm(&contract).unwrap();
+        let (candidate, module, _, _) =
+            synthesize_wasm_with_metrics(&contract, SynthesisOptions::default()).unwrap();
 
         assert_eq!(candidate.eval(&[0]), 0);
         assert_eq!(candidate.eval(&[4]), 1);
@@ -2320,7 +2268,8 @@ mod tests {
         let contract =
             parse("program toggle(done: bool) -> bool { gives answer equals (done != true); }")
                 .unwrap();
-        let (candidate, module) = synthesize_wasm(&contract).unwrap();
+        let (candidate, module, _, _) =
+            synthesize_wasm_with_metrics(&contract, SynthesisOptions::default()).unwrap();
 
         assert_eq!(candidate.eval(&[0]), 1);
         assert_eq!(candidate.eval(&[1]), 0);
@@ -2372,7 +2321,8 @@ mod tests {
             "../../../tests/legacy/properties/property_at_least_ten.ax"
         ))
         .unwrap();
-        let (candidate, module) = synthesize_wasm(&contract).unwrap();
+        let (candidate, module, _, _) =
+            synthesize_wasm_with_metrics(&contract, SynthesisOptions::default()).unwrap();
 
         for (input, expected) in [(3, 10), (10, 10), (11, 11)] {
             assert_eq!(candidate.eval(&[input]), expected);
@@ -2386,7 +2336,8 @@ mod tests {
     #[test]
     fn synthesizes_bit_mask_and_wrapping_subtraction_properties() {
         let mask = parse(include_str!("../../../tests/legacy/basics/bitwise.ax")).unwrap();
-        let (mask_candidate, mask_module) = synthesize_wasm(&mask).unwrap();
+        let (mask_candidate, mask_module, _, _) =
+            synthesize_wasm_with_metrics(&mask, SynthesisOptions::default()).unwrap();
         assert_eq!(mask_candidate.eval(&[0b1100, 0b1010]), 0b1000);
         assert_eq!(
             axiom_wasm::run_with_args(&mask_module, &[u32::MAX, 0]).unwrap(),
@@ -2394,7 +2345,8 @@ mod tests {
         );
 
         let subtract = parse(include_str!("../../../tests/legacy/basics/subtract.ax")).unwrap();
-        let (subtract_candidate, subtract_module) = synthesize_wasm(&subtract).unwrap();
+        let (subtract_candidate, subtract_module, _, _) =
+            synthesize_wasm_with_metrics(&subtract, SynthesisOptions::default()).unwrap();
         assert_eq!(subtract_candidate.eval(&[0]), u32::MAX);
         assert_eq!(
             axiom_wasm::run_with_args(&subtract_module, &[42]).unwrap(),
@@ -2432,7 +2384,8 @@ mod tests {
 
         for (source, inputs) in cases {
             let contract = parse(source).unwrap();
-            let (candidate, module) = synthesize_wasm(&contract).unwrap();
+            let (candidate, module, _, _) =
+                synthesize_wasm_with_metrics(&contract, SynthesisOptions::default()).unwrap();
             assert_eq!(
                 axiom_verify::verify(&contract, &candidate).unwrap(),
                 ProofResult::Verified

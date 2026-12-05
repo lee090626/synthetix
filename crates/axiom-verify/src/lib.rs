@@ -65,9 +65,6 @@ pub enum ProofResult {
     SolverUnknown,
 }
 
-/// Compatibility name for callers that still use the pre-v4.2 API.
-pub type VerificationResult = ProofResult;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractCheck {
     Valid,
@@ -151,14 +148,6 @@ fn solver_check(solver: &Solver, metrics: &mut Option<&mut VerificationMetrics>)
 /// valid scalar input.
 pub fn check_preconditions(contract: &Contract) -> Result<PreconditionResult, String> {
     check_preconditions_inner(contract, &mut None)
-}
-
-pub fn check_preconditions_with_metrics(
-    contract: &Contract,
-) -> Result<(PreconditionResult, VerificationMetrics), String> {
-    let mut metrics = VerificationMetrics::default();
-    let result = check_preconditions_inner(contract, &mut Some(&mut metrics))?;
-    Ok((result, metrics))
 }
 
 fn check_preconditions_inner(
@@ -1380,7 +1369,7 @@ mod tests {
 
         assert_eq!(
             verify(&contract, &candidate).unwrap(),
-            VerificationResult::Verified
+            ProofResult::Verified
         );
     }
 
@@ -1390,7 +1379,7 @@ mod tests {
         let candidate = Expr::Arg(0);
 
         match verify(&contract, &candidate).unwrap() {
-            VerificationResult::Counterexample(values) => assert_eq!(values.len(), 1),
+            ProofResult::Counterexample(values) => assert_eq!(values.len(), 1),
             other => panic!("expected counterexample, got {other:?}"),
         }
     }
@@ -1423,21 +1412,6 @@ mod tests {
             check_preconditions(&contract).unwrap(),
             PreconditionResult::Satisfiable
         );
-    }
-
-    #[test]
-    fn precondition_metrics_separate_translation_from_solver_checks() {
-        let contract =
-            parse("contract guarded(x: u32) -> u32 { requires x > 0; ensures result == x; }")
-                .unwrap();
-
-        let (result, metrics) = check_preconditions_with_metrics(&contract).unwrap();
-
-        assert_eq!(result, PreconditionResult::Satisfiable);
-        assert_eq!(metrics.precondition_check_invocations, 1);
-        assert!(metrics.solver_invocations > metrics.precondition_check_invocations);
-        assert!(metrics.precondition_translation_time_ns > 0);
-        assert!(metrics.solver_time_ns > 0);
     }
 
     #[test]
@@ -1628,7 +1602,7 @@ mod tests {
 
         assert_eq!(
             verify(&contract, &candidate).unwrap(),
-            VerificationResult::Verified
+            ProofResult::Verified
         );
     }
 
@@ -1641,7 +1615,7 @@ mod tests {
 
         assert_eq!(
             verify(&contract, &candidate).unwrap(),
-            VerificationResult::Verified
+            ProofResult::Verified
         );
     }
 
@@ -1656,7 +1630,7 @@ mod tests {
 
         assert_eq!(
             verify(&contract, &candidate).unwrap(),
-            VerificationResult::Verified
+            ProofResult::Verified
         );
     }
 
@@ -1673,7 +1647,7 @@ mod tests {
 
         assert_eq!(
             verify(&contract, &candidate).unwrap(),
-            VerificationResult::Verified
+            ProofResult::Verified
         );
     }
 
