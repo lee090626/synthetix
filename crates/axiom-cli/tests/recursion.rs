@@ -3,7 +3,7 @@
 
 mod support;
 use support::{
-    JS_NUMBERS, PYTHON_NUMBERS, axiom, build_example, run_go, run_js, run_python, run_rust,
+    JS_NUMBERS, PYTHON_NUMBERS, axiom_output, build_example, run_go, run_js, run_python, run_rust,
     temp_project,
 };
 
@@ -92,10 +92,10 @@ fn axiom_run_calls_down_to_0() {
     let source = example();
     let stairs_rule = &source[source.find("# 계단").unwrap()..];
     let dir = temp_project("recursion-run", &[("stairs.ax", stairs_rule)]);
-    let (ok, out) = axiom(&dir, &["run", "stairs.ax", "--", "1001", "12"]);
-    assert!(ok, "{out}");
+    let (ok, stdout, stderr) = axiom_output(&dir, &["run", "stairs.ax", "--", "1001", "12"]);
+    assert!(ok, "{stdout}{stderr}");
     assert!(
-        out.contains(&format!("result: {}", stairs(1001, 12))),
-        "{out}"
+        stdout.contains(&format!("result: {}", stairs(1001, 12))),
+        "{stdout}"
     );
 }

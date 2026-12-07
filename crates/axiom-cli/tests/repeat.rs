@@ -3,7 +3,7 @@
 
 mod support;
 use support::{
-    JS_NUMBERS, PYTHON_NUMBERS, axiom, build_example, run_go, run_js, run_python, run_rust,
+    JS_NUMBERS, PYTHON_NUMBERS, axiom_output, build_example, run_go, run_js, run_python, run_rust,
     temp_project,
 };
 
@@ -112,10 +112,10 @@ fn axiom_run_repeats_the_step() {
     let source = example();
     let savings_rule = &source[..source.find("\n# 대출").unwrap()];
     let dir = temp_project("repeat-run", &[("savings.ax", savings_rule)]);
-    let (ok, out) = axiom(&dir, &["run", "savings.ax", "--", "1000", "10", "2"]);
-    assert!(ok, "{out}");
+    let (ok, stdout, stderr) = axiom_output(&dir, &["run", "savings.ax", "--", "1000", "10", "2"]);
+    assert!(ok, "{stdout}{stderr}");
     assert!(
-        out.contains(&format!("result: {}", savings(1000, 10, 2))),
-        "{out}"
+        stdout.contains(&format!("result: {}", savings(1000, 10, 2))),
+        "{stdout}"
     );
 }

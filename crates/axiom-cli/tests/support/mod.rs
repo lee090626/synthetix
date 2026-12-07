@@ -33,16 +33,24 @@ pub fn temp_project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
-/// Runs `axiom <args>` in `dir`: whether it succeeded, and stdout then stderr.
-pub fn axiom(dir: &Path, args: &[&str]) -> (bool, String) {
+/// Runs `axiom <args>` in `dir`: whether it succeeded, stdout, and stderr.
+pub fn axiom_output(dir: &Path, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .args(args)
         .current_dir(dir)
         .output()
         .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Runs `axiom <args>` in `dir`: whether it succeeded, and stdout then stderr.
+pub fn axiom(dir: &Path, args: &[&str]) -> (bool, String) {
+    let (ok, stdout, stderr) = axiom_output(dir, args);
+    (ok, stdout + &stderr)
 }
 
 /// Copies `examples/<example>/rules.ax` into a project folder and runs
