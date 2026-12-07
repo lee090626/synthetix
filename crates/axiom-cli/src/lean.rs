@@ -6,7 +6,7 @@ use std::process::Command;
 
 use axiom_ami::Expr;
 use axiom_parser::Contract;
-use axiom_verify::lean::{LeanExport, export, export_split};
+use axiom_verify::lean::{LeanExport, export, export_split, splits_first};
 
 pub enum Outcome {
     Proved,
@@ -34,9 +34,24 @@ impl Outcome {
 }
 
 /// Writes the theorem to `path` (unless the rule is not covered) and runs
-/// `lean` on it. When Lean times out, tries once more with a proof split
-/// over the values of an input with a small range (`export_split`).
+/// `lean` on it. A rule that divides by (or multiplies) an input with a small
+/// range is split over that input's values from the start (`splits_first`):
+/// each case then uses a fixed number, which `bv_decide` solves far faster
+/// than a variable divisor. Unless the split is proved, the whole proof
+/// decides: a timeout in one case can surface as FAILED (the case tactic's
+/// `first` reports its last alternative's error, not "timed out"), so only
+/// the whole proof may say FAILED or UNPROVEN.
+/// Any other rule is proven whole first and split only after a timeout.
 pub fn prove(contract: &Contract, candidate: &Expr, path: &Path) -> Result<Outcome, String> {
+    if splits_first(contract, candidate)
+        && let Some(split) = export_split(contract, candidate)
+    {
+        let outcome = check(split, path)?;
+        if matches!(outcome, Outcome::Proved | Outcome::Skipped) {
+            return Ok(outcome);
+        }
+        return check(export(contract, candidate), path);
+    }
     let outcome = check(export(contract, candidate), path)?;
     if !matches!(outcome, Outcome::Unproven) {
         return Ok(outcome);

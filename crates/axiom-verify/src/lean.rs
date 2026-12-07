@@ -94,6 +94,114 @@ pub fn export_split(contract: &Contract, candidate: &Expr) -> Option<LeanExport>
     })
 }
 
+/// Whether [`export_split`] should be tried before [`export`]: the answer
+/// divides by the input with the fewest values, or multiplies it by
+/// something that is not a number. Splitting turns each into a fixed
+/// number; other rules are faster proven whole, so they split only after a
+/// timeout.
+pub fn splits_first(contract: &Contract, candidate: &Expr) -> bool {
+    let Some((name, ..)) = smallest_range(contract) else {
+        return false;
+    };
+    let Some(index) = contract.params.iter().position(|param| param.name == name) else {
+        return false;
+    };
+    u8::try_from(index).is_ok_and(|index| hard_with(candidate, index))
+}
+
+/// `expr` divides by input `arg`, or multiplies `arg` by a non-number.
+fn hard_with(expr: &Expr, arg: u8) -> bool {
+    match expr {
+        Expr::Arg(_) | Expr::Const(_) => false,
+        Expr::Div(a, b) | Expr::Rem(a, b) | Expr::SDiv(a, b) | Expr::SRem(a, b) => {
+            mentions(b, arg) || hard_with(a, arg) || hard_with(b, arg)
+        }
+        Expr::Mul(a, b) => {
+            let fixed = |e: &Expr| matches!(e, Expr::Const(_));
+            (!fixed(a) && !fixed(b) && (mentions(a, arg) || mentions(b, arg)))
+                || hard_with(a, arg)
+                || hard_with(b, arg)
+        }
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Shl(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Eq(a, b)
+        | Expr::Ne(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Le(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Ge(a, b)
+        | Expr::SLt(a, b)
+        | Expr::SLe(a, b)
+        | Expr::SGt(a, b)
+        | Expr::SGe(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Guard {
+            condition: a,
+            value: b,
+        } => hard_with(a, arg) || hard_with(b, arg),
+        Expr::Select {
+            condition,
+            then_branch,
+            else_branch,
+        } => [condition, then_branch, else_branch]
+            .iter()
+            .any(|e| hard_with(e, arg)),
+        Expr::ArrayGet { elements, index } => {
+            hard_with(index, arg) || elements.iter().any(|e| hard_with(e, arg))
+        }
+    }
+}
+
+/// `expr` reads input `arg`.
+fn mentions(expr: &Expr, arg: u8) -> bool {
+    match expr {
+        Expr::Arg(index) => *index == arg,
+        Expr::Const(_) => false,
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Rem(a, b)
+        | Expr::SDiv(a, b)
+        | Expr::SRem(a, b)
+        | Expr::Shl(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Eq(a, b)
+        | Expr::Ne(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Le(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Ge(a, b)
+        | Expr::SLt(a, b)
+        | Expr::SLe(a, b)
+        | Expr::SGt(a, b)
+        | Expr::SGe(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Guard {
+            condition: a,
+            value: b,
+        } => mentions(a, arg) || mentions(b, arg),
+        Expr::Select {
+            condition,
+            then_branch,
+            else_branch,
+        } => [condition, then_branch, else_branch]
+            .iter()
+            .any(|e| mentions(e, arg)),
+        Expr::ArrayGet { elements, index } => {
+            mentions(index, arg) || elements.iter().any(|e| mentions(e, arg))
+        }
+    }
+}
+
 /// The unsigned input with the fewest values, from `need` lines comparing it
 /// with a number (`x <= 50`, `x >= 1`, also inside `and`).
 fn smallest_range(contract: &Contract) -> Option<(String, u64, u64)> {
@@ -265,8 +373,10 @@ fn build(
                 .map(|value| format!("{} = {value}#{width}", ident(name)))
                 .collect::<Vec<_>>();
             let names = vec!["h"; cases.len() + 1].join(" | ");
+            // The last case rewrites the goal's own copy of the hypothesis:
+            // `simp [h]` could normalize the goal (`x * 1` to `x`) and miss it.
             format!(
-                "{steps}  rcases (show {} ∨ {hypothesis} = false by {BV_DECIDE}) with {names}\n  all_goals first | (subst h; {BV_DECIDE}) | simp [h]",
+                "{steps}  rcases (show {} ∨ {hypothesis} = false by {BV_DECIDE}) with {names}\n  all_goals first | (subst h; {BV_DECIDE}) | (rw [h]; rfl) | simp [h]",
                 cases.join(" ∨ ")
             )
         }
@@ -851,6 +961,42 @@ mod tests {
         assert!(lean.contains("(BitVec.udiv x_x x_y)"));
         assert!(lean.contains("(x_y != 0#32)"));
         assert!(lean.contains("bv_decide"));
+    }
+
+    #[test]
+    fn splits_first_only_when_dividing_or_multiplying_by_the_small_input() {
+        let contract = parse(
+            "contract f(t: u32, p: u32) -> u32 { requires t <= 1000 && p >= 1 && p <= 3; ensures result == t / p; }",
+        )
+        .unwrap();
+        let arg = |i| Box::new(Expr::Arg(i));
+        assert!(splits_first(&contract, &Expr::Div(arg(0), arg(1))));
+        assert!(splits_first(&contract, &Expr::Mul(arg(0), arg(1))));
+        // Dividing by a number, or by the other input, is proven whole first.
+        assert!(!splits_first(
+            &contract,
+            &Expr::Div(arg(1), Box::new(Expr::Const(2)))
+        ));
+        assert!(!splits_first(&contract, &Expr::Div(arg(1), arg(0))));
+        assert!(!splits_first(
+            &contract,
+            &Expr::Mul(arg(1), Box::new(Expr::Const(3)))
+        ));
+    }
+
+    #[test]
+    fn split_closes_the_failed_needs_case_with_the_goals_own_hypothesis() {
+        // `simp [h]` alone normalized `x * 1` in the goal and missed `h`
+        // (examples/any-length `share__core`).
+        let contract = parse(
+            "contract f(t: u32, p: u32) -> u32 { requires t <= 1000 && p >= 1 && p <= 3; ensures result == t / p; }",
+        )
+        .unwrap();
+        let candidate = Expr::Div(Box::new(Expr::Arg(0)), Box::new(Expr::Arg(1)));
+        let Some(LeanExport::Source(lean)) = export_split(&contract, &candidate) else {
+            panic!("expected a split proof");
+        };
+        assert!(lean.contains("| (rw [h]; rfl) | simp [h]"), "{lean}");
     }
 
     #[test]
