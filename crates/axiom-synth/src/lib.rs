@@ -1,12 +1,14 @@
 //! Minimal enumerative synthesizer for the first `mul8` vertical slice.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 use axiom_ami::Expr;
-use axiom_parser::{BinaryOp, Contract, DeclarationKind, SpecExpr, Type};
+use axiom_parser::{BinaryOp, Contract, DeclarationKind, Param, SpecExpr, Type};
 use axiom_verify::{ContractCheck, ProofResult, check_contract, verify};
 
 struct PreconditionsSatisfiable;
@@ -692,16 +694,71 @@ pub fn lower_requires(contract: &Contract) -> Result<Option<Expr>, String> {
     spec::lower_requires(contract)
 }
 
+/// The parts of a contract that `Clauses::new` and the ABI layout read.
+struct ClausesKey {
+    params: Vec<Param>,
+    return_type: Type,
+    requires: Vec<SpecExpr>,
+    ensures: Vec<SpecExpr>,
+}
+
+impl ClausesKey {
+    fn of(contract: &Contract) -> Self {
+        ClausesKey {
+            params: contract.params.clone(),
+            return_type: contract.return_type.clone(),
+            requires: contract.requires.clone(),
+            ensures: contract.ensures.clone(),
+        }
+    }
+
+    fn matches(&self, contract: &Contract) -> bool {
+        self.params == contract.params
+            && self.return_type == contract.return_type
+            && self.requires == contract.requires
+            && self.ensures == contract.ensures
+    }
+}
+
+/// The flattened input count, then the typed clauses, each as built.
+type PreparedClauses = Rc<(Result<usize, String>, Result<Clauses, String>)>;
+
+thread_local! {
+    /// The last contract checked on this thread, by content. Callers check many
+    /// inputs against one contract, and typing the clauses costs far more than
+    /// evaluating them.
+    static LAST_CLAUSES: RefCell<Option<(ClausesKey, PreparedClauses)>> =
+        const { RefCell::new(None) };
+}
+
+fn prepared_clauses(contract: &Contract) -> PreparedClauses {
+    LAST_CLAUSES.with(|cell| {
+        if let Some((key, prepared)) = &*cell.borrow()
+            && key.matches(contract)
+        {
+            return Rc::clone(prepared);
+        }
+        let prepared = Rc::new((
+            axiom_parser::verified_abi_layout(&contract.params).map(|(_, expected)| expected),
+            Clauses::new(contract),
+        ));
+        *cell.borrow_mut() = Some((ClausesKey::of(contract), Rc::clone(&prepared)));
+        prepared
+    })
+}
+
 /// Checks a concrete input against every `requires` clause.
 pub fn check_requires(contract: &Contract, args: &[u32]) -> Result<(), String> {
-    let (_, expected) = axiom_parser::verified_abi_layout(&contract.params)?;
+    let prepared = prepared_clauses(contract);
+    let (expected, clauses) = prepared.as_ref();
+    let expected = *expected.as_ref().map_err(Clone::clone)?;
     if args.len() != expected {
         return Err(format!(
             "expected {expected} flattened inputs, got {}",
             args.len()
         ));
     }
-    Clauses::new(contract)?.check_requires(args)
+    clauses.as_ref().map_err(Clone::clone)?.check_requires(args)
 }
 
 fn argument_candidates(
