@@ -20,24 +20,47 @@ env:
   READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
 
 jobs:
-  test:
-    name: fmt + workspace tests
+  fmt:
+    name: fmt
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+  # The tests run in three shards so the whole run stays under five minutes:
+  # the two slowest tests (95s and 85s) get their own shard, and the rest are
+  # split in two. Together the shards run every test exactly once.
+  test:
+    name: workspace tests (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: heavy
+            args: -E 'test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries)'
+          - shard: rest-1
+            args: -E 'not (test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries))' --partition count:1/2
+            doctests: true
+          - shard: rest-2
+            args: -E 'not (test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries))' --partition count:2/2
+    steps:
+      - uses: actions/checkout@v4
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          # Every shard builds the same thing, so they share one cache.
+          shared-key: test
           # One copy on the default branch, which every branch and PR can read;
           # per-branch copies pushed the repository past its 10GB cache limit.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'heavy' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Run tests
-        run: cargo nextest run --locked --workspace
+        run: cargo nextest run --locked --workspace ${{ matrix.args }}
       - name: Run doctests
+        if: matrix.doctests
         run: cargo test --locked --workspace --doc
 
   lean:
@@ -66,7 +89,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          save-if: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$(cat proofs/lean/lean-toolchain)"
@@ -74,10 +97,27 @@ jobs:
       - name: Build axiom
         run: cargo build --locked -p axiom-cli
       # Every example rule must be proven by Lean, not only by Z3 (issue #211).
+      # The examples run side by side; each writes only its own dist/.
       - name: Prove every example with Lean
         run: |
-          for config in examples/*/synthetix.toml; do
-            dir=$(dirname "$config")
-            echo "== $dir"
-            (cd "$dir" && "$GITHUB_WORKSPACE/target/debug/axiom" build --lean)
-          done
+          logs="$RUNNER_TEMP/lean-examples"
+          mkdir -p "$logs"
+          prove() {
+            dir=$1
+            log="$logs/$(basename "$dir").log"
+            if (cd "$dir" && "$GITHUB_WORKSPACE/target/debug/axiom" build --lean) > "$log" 2>&1; then
+              status=0
+            else
+              status=$?
+            fi
+            # `axiom` treats a missing `lean` as success; here it must fail.
+            if grep -q "SKIPPED (lean not found)" "$log"; then status=1; fi
+            echo "== $dir (exit $status)"
+            cat "$log"
+            return "$status"
+          }
+          export -f prove
+          export logs
+          dirs=$(for config in examples/*/synthetix.toml; do dirname "$config"; done)
+          test -n "$dirs"
+          printf '%s\n' $dirs | xargs -P "$(nproc)" -I{} bash -c 'prove "$1"' _ {}

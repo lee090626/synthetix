@@ -14,29 +14,53 @@ on:
 permissions:
   contents: write
 
+# A newer push to main supersedes an older cache-warming run; tag runs are
+# never cancelled, since one may be part-way through publishing.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   # z3-sys downloads Z3's release through the GitHub API (Linux and macOS).
   READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
 
 jobs:
+  # Tags only: a push to main was already tested by CI. Sharded like CI so a
+  # release stays under five minutes.
   test:
-    name: Workspace tests
+    name: Workspace tests (${{ matrix.shard }})
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: heavy
+            args: -E 'test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries)'
+          - shard: rest-1
+            args: -E 'not (test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries))' --partition count:1/2
+          - shard: rest-2
+            args: -E 'not (test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries))' --partition count:2/2
     steps:
       - uses: actions/checkout@v4
       - name: Restore CI Rust cache
         uses: Swatinem/rust-cache@v2
         with:
+          shared-key: test
           save-if: false
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
       - name: Run tests
-        run: cargo test --locked --workspace
+        run: cargo nextest run --locked --workspace ${{ matrix.args }}
 
   build-cli:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_RUST: "1.98.1"
     strategy:
       fail-fast: false
       matrix:
@@ -66,20 +90,22 @@ jobs:
             echo "- Target: ${{ matrix.target }}"
             echo "- Platform: ${{ matrix.platform }}"
           } > "$RUNNER_TEMP/native-cli-evidence/summary.md"
+      # Release binaries use a pinned toolchain, so a runner image update
+      # does not invalidate the cache (on Windows that recompiles Z3: ~20 min).
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RELEASE_RUST" --profile minimal --target ${{ matrix.target }}
+          rustup default "$RELEASE_RUST"
       - name: Cache Rust build
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-
+          key: ${{ matrix.target }}
+          # Tags read main's copy; a tag's own copy is never read again.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build release CLI
         id: build_cli
         run: |
-          rustup target add ${{ matrix.target }}
           cargo build --locked --release -p axiom-cli --target ${{ matrix.target }}
       - name: Smoke test native release CLI
         id: smoke_cli
