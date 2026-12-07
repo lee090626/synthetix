@@ -1,30 +1,19 @@
 //! `with big numbers`: 64-bit rules are proven with 64-bit words, and are
 //! refused where output is still 32-bit.
 
-use std::{fs, path::Path, process::Command};
+use std::{fs, process::Command};
+
+mod support;
+use support::{axiom, temp_project};
 
 fn project(name: &str, rules: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("axiom-big-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("rules.ax"), rules).unwrap();
-    fs::write(
-        dir.join("synthetix.toml"),
-        "[project]\nentry = \"rules.ax\"\n",
+    temp_project(
+        &format!("big-{name}"),
+        &[
+            ("rules.ax", rules),
+            ("synthetix.toml", "[project]\nentry = \"rules.ax\"\n"),
+        ],
     )
-    .unwrap();
-    dir
-}
-
-fn axiom(dir: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
 }
 
 // 1조 won times 1000 does not fit in 32 bits but fits in 64.

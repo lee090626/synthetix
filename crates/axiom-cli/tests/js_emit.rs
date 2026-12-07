@@ -7,13 +7,10 @@ use std::{
     process::Command,
 };
 
-const MAX: u64 = 1_000_000;
+mod support;
+use support::first_product_fixture as fixture;
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/first-product")
-        .join(format!("{name}.ax"))
-}
+const MAX: u64 = 1_000_000;
 
 fn node_available() -> bool {
     Command::new("node").arg("--version").output().is_ok()

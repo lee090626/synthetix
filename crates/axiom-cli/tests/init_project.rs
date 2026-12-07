@@ -7,6 +7,9 @@ use std::{
     process::{Command, Output},
 };
 
+mod support;
+use support::temp_project;
+
 fn axiom(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_axiom"))
         .args(args)
@@ -16,15 +19,7 @@ fn axiom(dir: &Path, args: &[&str]) -> Output {
 }
 
 fn app(name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("axiom-init-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    for (file, contents) in files {
-        let path = dir.join(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-    }
-    dir
+    temp_project(&format!("init-{name}"), files)
 }
 
 fn stdout(out: &Output) -> String {

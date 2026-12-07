@@ -2,7 +2,10 @@
 //! that leaves it (`..`, an absolute path) is rejected before the file is read,
 //! so its text never reaches an error message.
 
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
+
+mod support;
+use support::axiom;
 
 const SECRET: &str = "API_TOKEN=secret-value-123";
 
@@ -25,14 +28,7 @@ fn setup(name: &str, rules: &str, entry: &str) -> std::path::PathBuf {
 }
 
 fn check(dir: &Path) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .arg("check")
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
+    axiom(dir, &["check"])
 }
 
 const USE_X: &str = "use_x(x)\n  need x <= 10\n  always -> x\n  promise answer <= 10\n";

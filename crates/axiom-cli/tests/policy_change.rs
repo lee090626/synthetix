@@ -9,6 +9,9 @@ use std::{
     process::Command,
 };
 
+mod support;
+use support::temp_project;
+
 const VERIFIED: [&str; 6] = [
     "app.wasm",
     "app.js",
@@ -54,16 +57,16 @@ fn write_spec(dir: &Path, spec: &Spec) {
 }
 
 fn project(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("axiom-stage5-{}-{tag}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("synthetix.toml"),
-        "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
+    temp_project(
+        &format!("stage5-{tag}"),
+        &[
+            (
+                "synthetix.toml",
+                "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
+            ),
+            ("package.json", "{\"type\":\"module\"}"),
+        ],
     )
-    .unwrap();
-    fs::write(dir.join("package.json"), "{\"type\":\"module\"}").unwrap();
-    dir
 }
 
 /// Builds and returns (success, stderr).

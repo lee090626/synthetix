@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+use support::build_example;
+
 /// What every harness prints, one line per call.
 const EXPECTED: &[&str] = &[
     "12000 1200 1", // quote(1000, 12)
@@ -19,23 +22,7 @@ const EXPECTED: &[&str] = &[
 ];
 
 fn build(emit: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("axiom-records-{emit}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/records");
-    fs::copy(example.join("rules.ax"), dir.join("rules.ax")).unwrap();
-    fs::copy(example.join("synthetix.toml"), dir.join("synthetix.toml")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .args(["build", "--emit", emit])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    dir
+    build_example("records", "records", emit)
 }
 
 fn run(program: &str, args: &[&str], dir: &Path) -> Vec<String> {

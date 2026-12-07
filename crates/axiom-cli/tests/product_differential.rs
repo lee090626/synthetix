@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
     process::Command,
     time::{Duration, SystemTime},
 };
@@ -12,18 +11,15 @@ use axiom_synth::{SynthesisOptions, check_requires, lower_requires, synthesize_w
 use axiom_verify::{PreconditionResult, ProofResult, check_preconditions, reference, verify};
 use serde_json::{Value, json};
 
+mod support;
+use support::first_product_fixture as fixture;
+
 struct Product {
     contract: Contract,
     candidate: Expr,
     wasm: Vec<u8>,
     guard: Expr,
     guard_wasm: Vec<u8>,
-}
-
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/first-product")
-        .join(format!("{name}.ax"))
 }
 
 fn compile(name: &str) -> Product {

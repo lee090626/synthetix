@@ -3,79 +3,19 @@
 //! core rule), including empty lists, lists past the length limit, and items
 //! past their `need` lines. Uses `$GO` when set, else `go` on the PATH.
 
-use std::{
-    collections::HashMap,
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-};
+use std::{collections::HashMap, fs};
 
 use axiom_parser::{Contract, Fold, ListRule, Type, parse_module};
 
+mod support;
+use support::{axiom, build_example, next, run_go, run_js, run_lines, run_rust, temp_project};
+
 fn example() -> String {
-    fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/any-length/rules.ax"),
-    )
-    .unwrap()
+    support::example("any-length")
 }
 
-fn build(emit: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("axiom-any-{emit}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("rules.ax"), example()).unwrap();
-    fs::write(
-        dir.join("synthetix.toml"),
-        "[project]\nentry = \"rules.ax\"\n",
-    )
-    .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .args(["build", "--emit", emit])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    dir
-}
-
-fn run(program: &str, args: &[&str], dir: &Path, input: &str) -> Vec<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .env("GOCACHE", dir.join("gocache"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(String::from)
-        .collect()
-}
-
-fn next(seed: &mut u64) -> u64 {
-    *seed = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    *seed >> 11
+fn build(emit: &str) -> std::path::PathBuf {
+    build_example("any-length", "any", emit)
 }
 
 /// A value as a word of the rule's width.
@@ -283,17 +223,17 @@ for (const line of lines) {
 fn js_matches_the_evaluator() {
     let (input, answers) = cases();
     let dir = build("js");
-    fs::write(dir.join("harness.mjs"), format!("import {{ createRequire }} from \"module\";\nconst require = createRequire(import.meta.url);\n{JS}")).unwrap();
-    let module = parse_module(&example()).unwrap();
-    let mut args = vec!["harness.mjs".to_string(), dir.display().to_string()];
-    args.extend(
-        module
-            .contracts
-            .iter()
-            .filter_map(|c| c.list.as_ref().filter(|_| c.wide).map(|r| r.name.clone())),
+    let harness = format!(
+        "import {{ createRequire }} from \"module\";\nconst require = createRequire(import.meta.url);\n{JS}"
     );
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    assert_eq!(run("node", &args, &dir, &input), answers);
+    let module = parse_module(&example()).unwrap();
+    let wide: Vec<String> = module
+        .contracts
+        .iter()
+        .filter_map(|c| c.list.as_ref().filter(|_| c.wide).map(|r| r.name.clone()))
+        .collect();
+    let wide: Vec<&str> = wide.iter().map(String::as_str).collect();
+    assert_eq!(run_js(&dir, &harness, &wide, &input), answers);
 }
 
 const PY: &str = r#"
@@ -317,7 +257,7 @@ fn python_matches_the_evaluator() {
     fs::write(dir.join("harness.py"), PY).unwrap();
     let dist = dir.join("dist").display().to_string();
     assert_eq!(
-        run("python3", &["-I", "harness.py", &dist], &dir, &input),
+        run_lines("python3", &["-I", "harness.py", &dist], &dir, &input),
         answers
     );
 }
@@ -382,23 +322,7 @@ fn rust_matches_the_evaluator() {
     let main = format!(
         "mod contracts;\nuse contracts::*;\nuse std::io::BufRead;\nfn show<T: std::fmt::Display>(r: Result<T, AxiomError>) {{\n    match r {{ Ok(v) => println!(\"{{v}}\"), Err(_) => println!(\"ERR\") }}\n}}\nfn main() {{\n    for line in std::io::stdin().lock().lines() {{\n        let line = line.unwrap();\n        let f: Vec<&str> = line.split(' ').collect();\n        match f[0] {{\n{arms}            _ => unreachable!(),\n        }}\n    }}\n}}\n"
     );
-    fs::copy(dir.join("dist/contracts.rs"), dir.join("contracts.rs")).unwrap();
-    fs::write(dir.join("main.rs"), main).unwrap();
-    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-    let out = Command::new(rustc)
-        .args(["--edition", "2024", "-O", "main.rs", "-o", "main"])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        run(&dir.join("main").display().to_string(), &[], &dir, &input),
-        answers
-    );
+    assert_eq!(run_rust(&dir, &main, &["-O"], &input), answers);
 }
 
 #[test]
@@ -435,37 +359,13 @@ fn go_matches_the_evaluator() {
     let main = format!(
         "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"os\"\n\t\"strconv\"\n\t\"strings\"\n\t\"t/contracts\"\n)\n\nfunc num(s string) int64 {{\n\tif v, err := strconv.ParseInt(s, 10, 64); err == nil {{\n\t\treturn v\n\t}}\n\tv, _ := strconv.ParseUint(s, 10, 64)\n\treturn int64(v)\n}}\n\nfunc nums[T int32 | int64 | uint32 | uint64](s string) []T {{\n\tout := []T{{}}\n\tfor _, v := range strings.Split(strings.Trim(s, \"[]\"), \",\") {{\n\t\tif v != \"\" {{\n\t\t\tout = append(out, T(num(v)))\n\t\t}}\n\t}}\n\treturn out\n}}\n\nfunc show[T any](r T, err error) {{\n\tif err != nil {{\n\t\tfmt.Println(\"ERR\")\n\t}} else {{\n\t\tfmt.Println(r)\n\t}}\n}}\n\nfunc showList[T any](r []T, err error) {{\n\tif err != nil {{\n\t\tfmt.Println(\"ERR\")\n\t}} else {{\n\t\tfmt.Println(strings.ReplaceAll(strings.Trim(fmt.Sprint(r), \"[]\"), \" \", \",\"))\n\t}}\n}}\n\nfunc main() {{\n\tin := bufio.NewScanner(os.Stdin)\n\tin.Buffer(make([]byte, 1<<20), 1<<26)\n\tfor in.Scan() {{\n\t\tf := strings.Fields(in.Text())\n\t\tswitch f[0] {{\n{cases}\t\t}}\n\t}}\n}}\n"
     );
-    fs::create_dir_all(dir.join("app/contracts")).unwrap();
-    fs::copy(
-        dir.join("dist/contracts.go"),
-        dir.join("app/contracts/contracts.go"),
-    )
-    .unwrap();
-    fs::write(dir.join("app/go.mod"), "module t\n\ngo 1.21\n").unwrap();
-    fs::write(dir.join("app/main.go"), main).unwrap();
-    let go = std::env::var("GO").unwrap_or_else(|_| "go".into());
-    let app = dir.join("app");
-    assert_eq!(run(&go, &["run", "."], &app, &input), answers);
+    assert_eq!(run_go(&dir, &main, &input), answers);
 }
 
 #[test]
 fn axiom_run_adds_up_a_list() {
-    let dir = std::env::temp_dir().join(format!("axiom-any-run-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let cart: String = example()
-        .lines()
-        .take(8)
-        .map(|l| format!("{l}\n"))
-        .collect();
-    fs::write(dir.join("cart.ax"), cart).unwrap();
-    let run = |list: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-            .args(["run", "cart.ax", "--", list])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
-    };
+    let dir = temp_project("any-run", &[("cart.ax", &cart_lines())]);
+    let run = |list: &str| axiom(&dir, &["run", "cart.ax", "--", list]).1;
     assert!(run("[1,2,3]").contains("result: 6"));
     assert!(run("[100000,100000,100000]").contains("result: 200000"));
     assert!(run("[]").contains("result: 0"));
@@ -474,57 +374,29 @@ fn axiom_run_adds_up_a_list() {
 
 #[test]
 fn axiom_run_answers_with_a_list() {
-    let dir = std::env::temp_dir().join(format!("axiom-any-each-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
     let source = example();
     let share = source[source.find("share(").unwrap()..]
         .split("\n\n")
         .next()
         .unwrap();
-    fs::write(dir.join("share.ax"), share).unwrap();
-    let run = |list: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-            .args(["run", "share.ax", "--", list, "1000"])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
-    };
+    let dir = temp_project("any-each", &[("share.ax", share)]);
+    let run = |list: &str| axiom(&dir, &["run", "share.ax", "--", list, "1000"]).1;
     assert!(run("[1,2,1]").contains("result: [250,500,250]"));
     assert!(run("[]").contains("input violates a requires clause"));
 }
 
-fn project_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("axiom-any-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn axiom(dir: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
-}
-
 #[test]
 fn a_share_promise_of_at_least_zero_is_proven() {
-    let dir = project_dir("promise");
-    fs::write(
-        dir.join("synthetix.toml"),
-        "[project]\nentry = \"share.ax\"\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("share.ax"),
-        "share(weights[n], total)\n  need n <= 50\n  need n >= 1\n  need weights >= 1 and weights <= 1000\n  need total <= 1000000\n  always -> total * weights / sum(weights)\n  promise sum(answer) >= 0\n",
-    )
-    .unwrap();
+    let dir = temp_project(
+        "any-promise",
+        &[
+            ("synthetix.toml", "[project]\nentry = \"share.ax\"\n"),
+            (
+                "share.ax",
+                "share(weights[n], total)\n  need n <= 50\n  need n >= 1\n  need weights >= 1 and weights <= 1000\n  need total <= 1000000\n  always -> total * weights / sum(weights)\n  promise sum(answer) >= 0\n",
+            ),
+        ],
+    );
     let (ok, text) = axiom(&dir, &["build"]);
     assert!(ok, "{text}");
     assert!(text.contains("proof_result: VERIFIED"), "{text}");
@@ -532,8 +404,7 @@ fn a_share_promise_of_at_least_zero_is_proven() {
 
 #[test]
 fn a_list_rule_is_built_only_in_a_project() {
-    let dir = project_dir("single");
-    fs::write(dir.join("cart.ax"), cart_lines()).unwrap();
+    let dir = temp_project("any-single", &[("cart.ax", &cart_lines())]);
     let (ok, text) = axiom(&dir, &["build", "cart.ax"]);
     assert!(!ok);
     assert!(text.contains("needs a project"), "{text}");
@@ -549,8 +420,7 @@ fn cart_lines() -> String {
 
 #[test]
 fn axiom_run_rejects_an_empty_list_item() {
-    let dir = project_dir("empty-item");
-    fs::write(dir.join("cart.ax"), cart_lines()).unwrap();
+    let dir = temp_project("any-empty-item", &[("cart.ax", &cart_lines())]);
     let (ok, text) = axiom(&dir, &["run", "cart.ax", "--", "[10,,20]"]);
     assert!(!ok);
     assert!(text.contains("invalid u32 input ''"), "{text}");
@@ -558,8 +428,7 @@ fn axiom_run_rejects_an_empty_list_item() {
 
 #[test]
 fn axiom_run_rejects_report_and_output_for_a_list_rule() {
-    let dir = project_dir("run-flags");
-    fs::write(dir.join("cart.ax"), cart_lines()).unwrap();
+    let dir = temp_project("any-run-flags", &[("cart.ax", &cart_lines())]);
     let (ok, text) = axiom(
         &dir,
         &["run", "cart.ax", "--", "[10,20]", "--report", "r.json"],
