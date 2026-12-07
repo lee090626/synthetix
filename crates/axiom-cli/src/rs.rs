@@ -291,25 +291,14 @@ fn any_length_wrapper(core: &Contract, rule: &axiom_parser::ListRule) -> Result<
             params.push(format!("p{i}: {ty}"));
         }
     }
-    let item_args: Vec<String> = rule
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, (_, list))| {
-            if *list {
-                format!("p{i}[i]")
-            } else {
-                format!("p{i}")
-            }
-        })
-        .collect();
+    let names: Vec<String> = (0..rule.params.len()).map(|i| format!("p{i}")).collect();
+    let (item_args, mut core_args) = crate::js::any_length_args(rule, &names, "i");
     let mut sums = String::new();
     let (mut first_loop, mut second_loop) = (String::new(), String::new());
     for (k, (item, fold)) in rule.items.iter().zip(&rule.folds).enumerate() {
         sums += &format!("    let mut sum{}: {ty} = 0;\n", k + 1);
         // An item taking list totals (`sum(w / sum(w))`) runs in a second loop.
-        let mut args = item_args.clone();
-        args.extend(rule.uses[k].iter().map(|j| format!("sum{}", j + 1)));
+        let args = crate::js::item_args_with_sums(rule, &item_args, k);
         let call = format!("{}({})?", ident(item)?, args.join(", "));
         let body = if rule.uses[k].is_empty() {
             &mut first_loop
@@ -322,25 +311,11 @@ fn any_length_wrapper(core: &Contract, rule: &axiom_parser::ListRule) -> Result<
             }
             axiom_parser::Fold::Min | axiom_parser::Fold::Max => format!(
                 "        let v = {call};\n        if i == 0 || v {} sum{} {{\n            sum{1} = v;\n        }}\n",
-                if *fold == axiom_parser::Fold::Min {
-                    "<"
-                } else {
-                    ">"
-                },
+                crate::js::fold_keeps(fold),
                 k + 1
             ),
         };
     }
-    let mut core_args: Vec<String> = if rule.each {
-        item_args.clone()
-    } else {
-        rule.params
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, list))| !*list)
-            .map(|(i, _)| format!("p{i}"))
-            .collect()
-    };
     core_args.push(format!("n as {ty}"));
     if rule.position {
         core_args.push(format!("(i + 1) as {ty}"));

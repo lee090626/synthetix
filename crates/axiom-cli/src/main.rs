@@ -284,34 +284,12 @@ fn build_command(args: &[String]) -> Result<(), String> {
         return web::build_with_options(&config, &root.join("dist"), emit, lean).map(|_| ());
     }
     let options = parse_build_args(args)?;
-    let (contract, candidate, module, diagnostic, candidates_checked) = match synthesize(
-        options.input,
-        options.timeout,
-        options.max_candidates,
-        options.max_memory_bytes,
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            if let Some(report) = &options.report {
-                write_failure_report(
-                    report,
-                    "build",
-                    &error,
-                    ReportDetails {
-                        source: options.input,
-                        inputs: None,
-                        result: None,
-                        diagnostic: None,
-                        timeout: options.timeout,
-                        max_candidates: options.max_candidates,
-                        max_memory_bytes: options.max_memory_bytes,
-                        candidates_checked: 0,
-                    },
-                )?;
-            }
-            return Err(error);
-        }
-    };
+    let synth = &options.synth;
+    let (contract, candidate, module, diagnostic, candidates_checked) =
+        match synthesize(synth.input, synth.options()) {
+            Ok(result) => result,
+            Err(error) => return synth.fail("build", None, error),
+        };
     fs::write(&options.output, &module)
         .map_err(|error| format!("cannot write {}: {error}", options.output.display()))?;
     if options.emit_js {
@@ -326,23 +304,14 @@ fn build_command(args: &[String]) -> Result<(), String> {
         println!("wrote: {}", js_path.display());
         println!("wrote: {}", dts_path.display());
     }
-    if let Some(report) = &options.report {
+    if let Some(report) = &synth.report {
         write_report(
             report,
             "build",
             &contract,
             &candidate,
             &options.output,
-            ReportDetails {
-                inputs: None,
-                result: None,
-                diagnostic: diagnostic.as_deref(),
-                source: options.input,
-                timeout: options.timeout,
-                max_candidates: options.max_candidates,
-                max_memory_bytes: options.max_memory_bytes,
-                candidates_checked,
-            },
+            synth.details(None, None, diagnostic.as_deref(), candidates_checked),
         )?;
     }
 
@@ -359,7 +328,7 @@ fn build_command(args: &[String]) -> Result<(), String> {
     }
     println!("verified: true");
     println!("wrote: {}", options.output.display());
-    if let Some(report) = options.report {
+    if let Some(report) = &synth.report {
         println!("report: {}", report.display());
     }
     Ok(())
@@ -399,7 +368,8 @@ fn run_command(args: &[String]) -> Result<(), String> {
         return headless::run(args);
     }
     let options = parse_run_args(args)?;
-    if let Ok(source) = fs::read_to_string(options.input)
+    let synth = &options.synth;
+    if let Ok(source) = fs::read_to_string(synth.input)
         && let Ok(module) = axiom_parser::parse_module(&source)
         && let Some(core) = module.contracts.iter().find(|c| c.list.is_some())
         && core
@@ -407,26 +377,26 @@ fn run_command(args: &[String]) -> Result<(), String> {
             .as_ref()
             .is_some_and(|r| r.items.len() + 1 == module.contracts.len())
     {
-        if options.report.is_some() || options.output.is_some() {
+        if synth.report.is_some() || options.output.is_some() {
             return Err(
                 "a list rule's run prints the result only: drop --report and -o".to_string(),
             );
         }
         return run_any_length(&module.contracts, core, &options.values);
     }
-    if let Ok(source) = fs::read_to_string(options.input)
+    if let Ok(source) = fs::read_to_string(synth.input)
         && let Ok(module) = axiom_parser::parse_module(&source)
         && module.contracts.len() == 2
         && let Some(step) = module.contracts.iter().find(|c| c.repeat.is_some())
     {
-        if options.report.is_some() || options.output.is_some() {
+        if synth.report.is_some() || options.output.is_some() {
             return Err(
                 "a repeat rule's run prints the result only: drop --report and -o".to_string(),
             );
         }
         return run_repeat(&module.contracts, step, &options.values);
     }
-    let contract = read_contract(options.input)?;
+    let contract = read_contract(synth.input)?;
     if contract.params.len() != options.values.len() {
         return Err(format!(
             "contract expects {} inputs, got {}",
@@ -449,60 +419,17 @@ fn run_command(args: &[String]) -> Result<(), String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     if let Err(error) = check_requires(&contract, &values) {
-        if let Some(report) = &options.report {
-            write_failure_report(
-                report,
-                "run",
-                &error,
-                ReportDetails {
-                    source: options.input,
-                    inputs: Some(&values),
-                    result: None,
-                    diagnostic: None,
-                    timeout: options.timeout,
-                    max_candidates: options.max_candidates,
-                    max_memory_bytes: options.max_memory_bytes,
-                    candidates_checked: 0,
-                },
-            )?;
-        }
-        return Err(error);
+        return synth.fail("run", Some(&values), error);
     }
     let (candidate, module, diagnostic, candidates_checked) =
-        match axiom_synth::synthesize_wasm_with_metrics(
-            &contract,
-            axiom_synth::SynthesisOptions {
-                timeout: options.timeout,
-                max_candidates: options.max_candidates,
-                max_memory_bytes: options.max_memory_bytes,
-            },
-        ) {
+        match axiom_synth::synthesize_wasm_with_metrics(&contract, synth.options()) {
             Ok(result) => result,
-            Err(error) => {
-                if let Some(report) = &options.report {
-                    write_failure_report(
-                        report,
-                        "run",
-                        &error,
-                        ReportDetails {
-                            source: options.input,
-                            inputs: Some(&values),
-                            result: None,
-                            diagnostic: None,
-                            timeout: options.timeout,
-                            max_candidates: options.max_candidates,
-                            max_memory_bytes: options.max_memory_bytes,
-                            candidates_checked: 0,
-                        },
-                    )?;
-                }
-                return Err(error);
-            }
+            Err(error) => return synth.fail("run", Some(&values), error),
         };
     let output = options
         .output
         .clone()
-        .unwrap_or_else(|| default_output_path(options.input));
+        .unwrap_or_else(|| default_output_path(synth.input));
     fs::write(&output, &module)
         .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     let result = if contract.wide {
@@ -511,25 +438,21 @@ fn run_command(args: &[String]) -> Result<(), String> {
         let narrow: Vec<u32> = values.iter().map(|value| *value as u32).collect();
         u64::from(axiom_wasm::run_with_args(&module, &narrow)?)
     };
-    if let Some(report) = &options.report {
+    if let Some(report) = &synth.report {
         write_report(
             report,
             "run",
             &contract,
             &candidate,
             &output,
-            ReportDetails {
-                inputs: Some(&values),
-                result: Some(result),
-                diagnostic: diagnostic
+            synth.details(
+                Some(&values),
+                Some(result),
+                diagnostic
                     .as_ref()
                     .map(axiom_verify::Diagnostic::status_name),
-                source: options.input,
-                timeout: options.timeout,
-                max_candidates: options.max_candidates,
-                max_memory_bytes: options.max_memory_bytes,
                 candidates_checked,
-            },
+            ),
         )?;
     }
 
@@ -563,7 +486,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
     };
     println!("result: {answer}");
     println!("wrote: {}", output.display());
-    if let Some(report) = options.report {
+    if let Some(report) = &synth.report {
         println!("report: {}", report.display());
     }
     Ok(())
@@ -941,20 +864,11 @@ fn type_name(ty: &axiom_parser::Type) -> &'static str {
 
 fn synthesize(
     input: &str,
-    timeout: Option<Duration>,
-    max_candidates: usize,
-    max_memory_bytes: usize,
+    options: axiom_synth::SynthesisOptions,
 ) -> Result<SynthesisOutput, String> {
     let contract = read_contract(input)?;
     let (candidate, module, diagnostic, candidates_checked) =
-        axiom_synth::synthesize_wasm_with_metrics(
-            &contract,
-            axiom_synth::SynthesisOptions {
-                timeout,
-                max_candidates,
-                max_memory_bytes,
-            },
-        )?;
+        axiom_synth::synthesize_wasm_with_metrics(&contract, options)?;
     Ok((
         contract,
         candidate,
@@ -1029,13 +943,13 @@ fn write_report(
     output: &Path,
     details: ReportDetails<'_>,
 ) -> Result<(), String> {
-    let source_bytes = fs::read(details.source)
-        .map_err(|error| format!("cannot read {} for report: {error}", details.source))?;
+    let source_bytes = fs::read(details.synth.input)
+        .map_err(|error| format!("cannot read {} for report: {error}", details.synth.input))?;
     let wasm_bytes = fs::read(output)
         .map_err(|error| format!("cannot read {} for report: {error}", output.display()))?;
     let mut artifact = ReportArtifact {
         command: command.to_string(),
-        source: details.source.to_string(),
+        source: details.synth.input.to_string(),
         contract: Some(contract.name.clone()),
         contract_check: Some("VALID".to_string()),
         synthesis_result: Some("FOUND".to_string()),
@@ -1046,10 +960,10 @@ fn write_report(
         next_action: "Run or integrate the emitted WASM artifact.".to_string(),
         candidate: Some(format!("{candidate:?}")),
         verified: true,
-        timeout_ms: details.timeout.map(|value| value.as_millis()),
+        timeout_ms: details.synth.timeout.map(|value| value.as_millis()),
         timed_out: false,
-        max_candidates: details.max_candidates,
-        max_memory_bytes: details.max_memory_bytes,
+        max_candidates: details.synth.max_candidates,
+        max_memory_bytes: details.synth.max_memory_bytes,
         candidate_count: Some(details.candidates_checked),
         resource_status: None,
         resource_limit: None,
@@ -1064,13 +978,10 @@ fn write_report(
 }
 
 struct ReportDetails<'a> {
-    source: &'a str,
+    synth: &'a SynthArgs<'a>,
     inputs: Option<&'a [u64]>,
     result: Option<u64>,
     diagnostic: Option<&'a str>,
-    timeout: Option<Duration>,
-    max_candidates: usize,
-    max_memory_bytes: usize,
     candidates_checked: usize,
 }
 
@@ -1092,14 +1003,14 @@ fn write_failure_report(
     let contract_check = error_status(error, "contract");
     let synthesis_result = error_status(error, "synthesis");
     let proof_result = error_status(error, "proof");
-    let contract = read_contract(details.source).ok();
+    let contract = read_contract(details.synth.input).ok();
     let resource_limited = synthesis_result == "RESOURCE_LIMIT";
     let timed_out = synthesis_result == "TIMEOUT";
     let source_bytes =
-        fs::read(details.source).unwrap_or_else(|_| details.source.as_bytes().to_vec());
+        fs::read(details.synth.input).unwrap_or_else(|_| details.synth.input.as_bytes().to_vec());
     let mut artifact = ReportArtifact {
         command: command.to_string(),
-        source: details.source.to_string(),
+        source: details.synth.input.to_string(),
         contract: contract.as_ref().map(|contract| contract.name.clone()),
         contract_check: (contract_check != "null").then_some(contract_check),
         synthesis_result: (synthesis_result != "null").then_some(synthesis_result),
@@ -1112,14 +1023,14 @@ fn write_failure_report(
         next_action: next_action_for_status(error).to_string(),
         candidate: None,
         verified: false,
-        timeout_ms: details.timeout.map(|value| value.as_millis()),
+        timeout_ms: details.synth.timeout.map(|value| value.as_millis()),
         timed_out,
-        max_candidates: details.max_candidates,
-        max_memory_bytes: details.max_memory_bytes,
+        max_candidates: details.synth.max_candidates,
+        max_memory_bytes: details.synth.max_memory_bytes,
         candidate_count: parse_candidate_count(error),
         resource_status: resource_limited.then(|| "RESOURCE_LIMIT".to_string()),
         resource_limit: resource_limited
-            .then(|| parse_resource_limit(error).unwrap_or(details.max_candidates)),
+            .then(|| parse_resource_limit(error).unwrap_or(details.synth.max_candidates)),
         counterexample: parse_counterexample(error),
         verification_artifact_hash: None,
         wasm_hash: None,
@@ -1355,13 +1266,89 @@ fn single_input<'a>(args: &'a [String], command: &str) -> Result<&'a str, String
     }
 }
 
-struct BuildArgs<'a> {
+/// The input and the synthesis flags `build` and `run` share.
+struct SynthArgs<'a> {
     input: &'a str,
-    output: PathBuf,
     report: Option<PathBuf>,
     timeout: Option<Duration>,
     max_candidates: usize,
     max_memory_bytes: usize,
+}
+
+impl<'a> SynthArgs<'a> {
+    fn new(input: &'a str) -> Self {
+        let defaults = axiom_synth::SynthesisOptions::default();
+        SynthArgs {
+            input,
+            report: None,
+            timeout: None,
+            max_candidates: defaults.max_candidates,
+            max_memory_bytes: defaults.max_memory_bytes,
+        }
+    }
+
+    /// Reads one shared flag at `args[*index]`; `false` when it is not one.
+    fn parse_flag(&mut self, args: &[String], index: &mut usize) -> Result<bool, String> {
+        match args[*index].as_str() {
+            "--report" => {
+                self.report = Some(PathBuf::from(required_value(args, index, "report path")?));
+            }
+            "--timeout-ms" => {
+                self.timeout = Some(parse_timeout(required_value(
+                    args,
+                    index,
+                    "timeout in milliseconds",
+                )?)?);
+            }
+            "--max-candidates" => {
+                self.max_candidates =
+                    parse_limit(required_value(args, index, "maximum candidate count")?)?;
+            }
+            "--max-memory-bytes" => {
+                self.max_memory_bytes =
+                    parse_limit(required_value(args, index, "maximum memory in bytes")?)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn options(&self) -> axiom_synth::SynthesisOptions {
+        axiom_synth::SynthesisOptions {
+            timeout: self.timeout,
+            max_candidates: self.max_candidates,
+            max_memory_bytes: self.max_memory_bytes,
+        }
+    }
+
+    fn details(
+        &'a self,
+        inputs: Option<&'a [u64]>,
+        result: Option<u64>,
+        diagnostic: Option<&'a str>,
+        candidates_checked: usize,
+    ) -> ReportDetails<'a> {
+        ReportDetails {
+            synth: self,
+            inputs,
+            result,
+            diagnostic,
+            candidates_checked,
+        }
+    }
+
+    /// Writes the failure report, if one was asked for, and returns `error`.
+    fn fail<T>(&self, command: &str, inputs: Option<&[u64]>, error: String) -> Result<T, String> {
+        if let Some(report) = &self.report {
+            write_failure_report(report, command, &error, self.details(inputs, None, None, 0))?;
+        }
+        Err(error)
+    }
+}
+
+struct BuildArgs<'a> {
+    synth: SynthArgs<'a>,
+    output: PathBuf,
     emit_js: bool,
     lean: bool,
 }
@@ -1398,15 +1385,16 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs<'_>, String> {
         .map(String::as_str)
         .ok_or_else(|| "missing input file".to_string())?;
     let mut output = default_output_path(input);
-    let mut report = None;
-    let mut timeout = None;
-    let mut max_candidates = axiom_synth::SynthesisOptions::default().max_candidates;
-    let mut max_memory_bytes = axiom_synth::SynthesisOptions::default().max_memory_bytes;
+    let mut synth = SynthArgs::new(input);
     let mut emit_js = false;
     let mut lean = false;
     let mut index = 1;
 
     while index < args.len() {
+        if synth.parse_flag(args, &mut index)? {
+            index += 1;
+            continue;
+        }
         match args[index].as_str() {
             "--emit" => match required_value(args, &mut index, "emit target")? {
                 "js" => emit_js = true,
@@ -1415,28 +1403,6 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs<'_>, String> {
             "--lean" => lean = true,
             "-o" | "--output" => {
                 output = PathBuf::from(required_value(args, &mut index, "output path")?);
-            }
-            "--report" => {
-                report = Some(PathBuf::from(required_value(
-                    args,
-                    &mut index,
-                    "report path",
-                )?));
-            }
-            "--timeout-ms" => {
-                timeout = Some(parse_timeout(required_value(
-                    args,
-                    &mut index,
-                    "timeout in milliseconds",
-                )?)?);
-            }
-            "--max-candidates" => {
-                max_candidates =
-                    parse_limit(required_value(args, &mut index, "maximum candidate count")?)?;
-            }
-            "--max-memory-bytes" => {
-                max_memory_bytes =
-                    parse_limit(required_value(args, &mut index, "maximum memory in bytes")?)?;
             }
             flag => return Err(format!("unknown build option: {flag}")),
         }
@@ -1451,25 +1417,17 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs<'_>, String> {
     }
 
     Ok(BuildArgs {
-        input,
+        synth,
         output,
-        report,
-        timeout,
-        max_candidates,
-        max_memory_bytes,
         emit_js,
         lean,
     })
 }
 
 struct RunArgs<'a> {
-    input: &'a str,
+    synth: SynthArgs<'a>,
     values: Vec<String>,
     output: Option<PathBuf>,
-    report: Option<PathBuf>,
-    timeout: Option<Duration>,
-    max_candidates: usize,
-    max_memory_bytes: usize,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs<'_>, String> {
@@ -1477,13 +1435,9 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs<'_>, String> {
         return Err("run requires an input file".to_string());
     }
 
-    let input = args[0].as_str();
+    let mut synth = SynthArgs::new(args[0].as_str());
     let mut values = Vec::new();
     let mut output = None;
-    let mut report = None;
-    let mut timeout = None;
-    let mut max_candidates = axiom_synth::SynthesisOptions::default().max_candidates;
-    let mut max_memory_bytes = axiom_synth::SynthesisOptions::default().max_memory_bytes;
     let mut index = if args.get(1).map(String::as_str) == Some("--") {
         2
     } else {
@@ -1491,6 +1445,10 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs<'_>, String> {
     };
 
     while index < args.len() {
+        if synth.parse_flag(args, &mut index)? {
+            index += 1;
+            continue;
+        }
         match args[index].as_str() {
             "-o" | "--output" => {
                 output = Some(PathBuf::from(required_value(
@@ -1499,28 +1457,6 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs<'_>, String> {
                     "output path",
                 )?));
             }
-            "--report" => {
-                report = Some(PathBuf::from(required_value(
-                    args,
-                    &mut index,
-                    "report path",
-                )?));
-            }
-            "--timeout-ms" => {
-                timeout = Some(parse_timeout(required_value(
-                    args,
-                    &mut index,
-                    "timeout in milliseconds",
-                )?)?);
-            }
-            "--max-candidates" => {
-                max_candidates =
-                    parse_limit(required_value(args, &mut index, "maximum candidate count")?)?;
-            }
-            "--max-memory-bytes" => {
-                max_memory_bytes =
-                    parse_limit(required_value(args, &mut index, "maximum memory in bytes")?)?;
-            }
             "--" => {}
             value => values.push(value.to_string()),
         }
@@ -1528,13 +1464,9 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs<'_>, String> {
     }
 
     Ok(RunArgs {
-        input,
+        synth,
         values,
         output,
-        report,
-        timeout,
-        max_candidates,
-        max_memory_bytes,
     })
 }
 
@@ -1700,10 +1632,10 @@ mod tests {
         ];
 
         let parsed = parse_build_args(&args).unwrap();
-        assert_eq!(parsed.report, Some(PathBuf::from("build.json")));
-        assert_eq!(parsed.timeout, Some(Duration::from_millis(250)));
-        assert_eq!(parsed.max_candidates, 12);
-        assert_eq!(parsed.max_memory_bytes, 4096);
+        assert_eq!(parsed.synth.report, Some(PathBuf::from("build.json")));
+        assert_eq!(parsed.synth.timeout, Some(Duration::from_millis(250)));
+        assert_eq!(parsed.synth.max_candidates, 12);
+        assert_eq!(parsed.synth.max_memory_bytes, 4096);
     }
 
     #[test]

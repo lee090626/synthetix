@@ -111,94 +111,20 @@ pub fn splits_first(contract: &Contract, candidate: &Expr) -> bool {
 
 /// `expr` divides by input `arg`, or multiplies `arg` by a non-number.
 fn hard_with(expr: &Expr, arg: u8) -> bool {
-    match expr {
-        Expr::Arg(_) | Expr::Const(_) => false,
-        Expr::Div(a, b) | Expr::Rem(a, b) | Expr::SDiv(a, b) | Expr::SRem(a, b) => {
-            mentions(b, arg) || hard_with(a, arg) || hard_with(b, arg)
-        }
-        Expr::Mul(a, b) => {
-            let fixed = |e: &Expr| matches!(e, Expr::Const(_));
-            (!fixed(a) && !fixed(b) && (mentions(a, arg) || mentions(b, arg)))
-                || hard_with(a, arg)
-                || hard_with(b, arg)
-        }
-        Expr::Add(a, b)
-        | Expr::Sub(a, b)
-        | Expr::Shl(a, b)
-        | Expr::BitAnd(a, b)
-        | Expr::BitOr(a, b)
-        | Expr::BitXor(a, b)
-        | Expr::Eq(a, b)
-        | Expr::Ne(a, b)
-        | Expr::Lt(a, b)
-        | Expr::Le(a, b)
-        | Expr::Gt(a, b)
-        | Expr::Ge(a, b)
-        | Expr::SLt(a, b)
-        | Expr::SLe(a, b)
-        | Expr::SGt(a, b)
-        | Expr::SGe(a, b)
-        | Expr::And(a, b)
-        | Expr::Or(a, b)
-        | Expr::Guard {
-            condition: a,
-            value: b,
-        } => hard_with(a, arg) || hard_with(b, arg),
-        Expr::Select {
-            condition,
-            then_branch,
-            else_branch,
-        } => [condition, then_branch, else_branch]
-            .iter()
-            .any(|e| hard_with(e, arg)),
-        Expr::ArrayGet { elements, index } => {
-            hard_with(index, arg) || elements.iter().any(|e| hard_with(e, arg))
-        }
-    }
+    let fixed = |e: &Expr| matches!(e, Expr::Const(_));
+    let own = match expr {
+        Expr::Div(_, b) | Expr::Rem(_, b) | Expr::SDiv(_, b) | Expr::SRem(_, b) => mentions(b, arg),
+        Expr::Mul(a, b) => !fixed(a) && !fixed(b) && (mentions(a, arg) || mentions(b, arg)),
+        _ => false,
+    };
+    own || expr.children().any(|e| hard_with(e, arg))
 }
 
 /// `expr` reads input `arg`.
 fn mentions(expr: &Expr, arg: u8) -> bool {
     match expr {
         Expr::Arg(index) => *index == arg,
-        Expr::Const(_) => false,
-        Expr::Add(a, b)
-        | Expr::Sub(a, b)
-        | Expr::Mul(a, b)
-        | Expr::Div(a, b)
-        | Expr::Rem(a, b)
-        | Expr::SDiv(a, b)
-        | Expr::SRem(a, b)
-        | Expr::Shl(a, b)
-        | Expr::BitAnd(a, b)
-        | Expr::BitOr(a, b)
-        | Expr::BitXor(a, b)
-        | Expr::Eq(a, b)
-        | Expr::Ne(a, b)
-        | Expr::Lt(a, b)
-        | Expr::Le(a, b)
-        | Expr::Gt(a, b)
-        | Expr::Ge(a, b)
-        | Expr::SLt(a, b)
-        | Expr::SLe(a, b)
-        | Expr::SGt(a, b)
-        | Expr::SGe(a, b)
-        | Expr::And(a, b)
-        | Expr::Or(a, b)
-        | Expr::Guard {
-            condition: a,
-            value: b,
-        } => mentions(a, arg) || mentions(b, arg),
-        Expr::Select {
-            condition,
-            then_branch,
-            else_branch,
-        } => [condition, then_branch, else_branch]
-            .iter()
-            .any(|e| mentions(e, arg)),
-        Expr::ArrayGet { elements, index } => {
-            mentions(index, arg) || elements.iter().any(|e| mentions(e, arg))
-        }
+        other => other.children().any(|e| mentions(e, arg)),
     }
 }
 

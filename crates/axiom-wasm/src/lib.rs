@@ -31,48 +31,11 @@ fn compiled(wasm: &[u8]) -> Result<(Engine, Module), String> {
 
 /// Returns the number of expression instructions emitted for an AMI tree.
 pub fn instruction_cost(expr: &Expr) -> usize {
+    let children: usize = expr.children().map(instruction_cost).sum();
     match expr {
-        Expr::Arg(_) | Expr::Const(_) => 1,
-        Expr::Add(lhs, rhs)
-        | Expr::Sub(lhs, rhs)
-        | Expr::Mul(lhs, rhs)
-        | Expr::Div(lhs, rhs)
-        | Expr::Rem(lhs, rhs)
-        | Expr::SDiv(lhs, rhs)
-        | Expr::SRem(lhs, rhs)
-        | Expr::Shl(lhs, rhs)
-        | Expr::BitAnd(lhs, rhs)
-        | Expr::BitOr(lhs, rhs)
-        | Expr::BitXor(lhs, rhs)
-        | Expr::Eq(lhs, rhs)
-        | Expr::Ne(lhs, rhs)
-        | Expr::Lt(lhs, rhs)
-        | Expr::Le(lhs, rhs)
-        | Expr::Gt(lhs, rhs)
-        | Expr::Ge(lhs, rhs)
-        | Expr::SLt(lhs, rhs)
-        | Expr::SLe(lhs, rhs)
-        | Expr::SGt(lhs, rhs)
-        | Expr::SGe(lhs, rhs)
-        | Expr::And(lhs, rhs)
-        | Expr::Or(lhs, rhs) => 1 + instruction_cost(lhs) + instruction_cost(rhs),
-        Expr::Select {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            1 + instruction_cost(condition)
-                + instruction_cost(then_branch)
-                + instruction_cost(else_branch)
-        }
-        Expr::ArrayGet { elements, index } => {
-            instruction_cost(index)
-                + elements.iter().map(instruction_cost).sum::<usize>()
-                + elements.len() * 4
-        }
-        Expr::Guard { condition, value } => {
-            1 + instruction_cost(condition) + instruction_cost(value)
-        }
+        // The index and elements, plus 4 instructions per element arm.
+        Expr::ArrayGet { elements, .. } => children + elements.len() * 4,
+        _ => 1 + children,
     }
 }
 

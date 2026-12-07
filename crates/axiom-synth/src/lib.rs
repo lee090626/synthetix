@@ -230,21 +230,10 @@ fn search_with_options(
                 first_verified = Some(candidate);
             }
             ProofResult::Counterexample(values) => {
-                let observe = cegis.observe(
-                    &clauses,
-                    values.iter().map(|value| *value as u32).collect(),
-                    started,
-                    options.timeout,
-                );
-                match observe {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Ok(SynthesisResult::ResourceLimit {
-                            candidates_checked: checked,
-                            limit: sample_limit,
-                        });
-                    }
-                    Err(error) => return Ok(sample_error_result(error, checked)),
+                if let Err(result) =
+                    cegis.learn(&clauses, &values, started, options.timeout, checked)
+                {
+                    return Ok(result);
                 }
             }
             ProofResult::SolverUnknown => {
@@ -375,21 +364,10 @@ fn search_with_options(
                     }
                 }
                 ProofResult::Counterexample(values) => {
-                    let observe = cegis.observe(
-                        &clauses,
-                        values.iter().map(|value| *value as u32).collect(),
-                        started,
-                        options.timeout,
-                    );
-                    match observe {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return Ok(SynthesisResult::ResourceLimit {
-                                candidates_checked: checked,
-                                limit: sample_limit,
-                            });
-                        }
-                        Err(error) => return Ok(sample_error_result(error, checked)),
+                    if let Err(result) =
+                        cegis.learn(&clauses, &values, started, options.timeout, checked)
+                    {
+                        return Ok(result);
                     }
                 }
                 ProofResult::SolverUnknown => {
@@ -620,6 +598,27 @@ impl CegisState {
             }
         }
         true
+    }
+
+    /// Adds a counterexample to the samples; `Err` is the result synthesis
+    /// stops with (the sample limit is full, or sampling failed).
+    fn learn(
+        &mut self,
+        clauses: &Clauses,
+        values: &[u64],
+        started: Instant,
+        timeout: Option<Duration>,
+        checked: usize,
+    ) -> Result<(), SynthesisResult> {
+        let counterexample = values.iter().map(|value| *value as u32).collect();
+        match self.observe(clauses, counterexample, started, timeout) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SynthesisResult::ResourceLimit {
+                candidates_checked: checked,
+                limit: self.max_samples,
+            }),
+            Err(error) => Err(sample_error_result(error, checked)),
+        }
     }
 
     fn observe(
@@ -988,54 +987,11 @@ fn ordered(lhs: Expr, rhs: Expr) -> (Expr, Expr) {
 }
 
 fn estimated_candidate_bytes(expr: &Expr) -> usize {
-    let own = std::mem::size_of::<Expr>();
-    match expr {
-        Expr::Arg(_) | Expr::Const(_) => own,
-        Expr::Add(lhs, rhs)
-        | Expr::Sub(lhs, rhs)
-        | Expr::Mul(lhs, rhs)
-        | Expr::Div(lhs, rhs)
-        | Expr::Rem(lhs, rhs)
-        | Expr::SDiv(lhs, rhs)
-        | Expr::SRem(lhs, rhs)
-        | Expr::Shl(lhs, rhs)
-        | Expr::BitAnd(lhs, rhs)
-        | Expr::BitOr(lhs, rhs)
-        | Expr::BitXor(lhs, rhs)
-        | Expr::Eq(lhs, rhs)
-        | Expr::Ne(lhs, rhs)
-        | Expr::Lt(lhs, rhs)
-        | Expr::Le(lhs, rhs)
-        | Expr::Gt(lhs, rhs)
-        | Expr::Ge(lhs, rhs)
-        | Expr::SLt(lhs, rhs)
-        | Expr::SLe(lhs, rhs)
-        | Expr::SGt(lhs, rhs)
-        | Expr::SGe(lhs, rhs)
-        | Expr::And(lhs, rhs)
-        | Expr::Or(lhs, rhs) => {
-            own + estimated_candidate_bytes(lhs) + estimated_candidate_bytes(rhs)
-        }
-        Expr::Select {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            own + estimated_candidate_bytes(condition)
-                + estimated_candidate_bytes(then_branch)
-                + estimated_candidate_bytes(else_branch)
-        }
-        Expr::ArrayGet { elements, index } => {
-            own + estimated_candidate_bytes(index)
-                + elements
-                    .iter()
-                    .map(estimated_candidate_bytes)
-                    .sum::<usize>()
-        }
-        Expr::Guard { condition, value } => {
-            own + estimated_candidate_bytes(condition) + estimated_candidate_bytes(value)
-        }
-    }
+    std::mem::size_of::<Expr>()
+        + expr
+            .children()
+            .map(estimated_candidate_bytes)
+            .sum::<usize>()
 }
 
 fn depth_one_candidates(

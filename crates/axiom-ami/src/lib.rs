@@ -89,6 +89,60 @@ impl Trap {
 }
 
 impl Expr {
+    /// The two operands of a binary node (`Add` through `Or`); `None` for the rest.
+    pub fn operands(&self) -> Option<(&Expr, &Expr)> {
+        match self {
+            Expr::Add(l, r)
+            | Expr::Sub(l, r)
+            | Expr::Mul(l, r)
+            | Expr::Div(l, r)
+            | Expr::Rem(l, r)
+            | Expr::SDiv(l, r)
+            | Expr::SRem(l, r)
+            | Expr::Shl(l, r)
+            | Expr::BitAnd(l, r)
+            | Expr::BitOr(l, r)
+            | Expr::BitXor(l, r)
+            | Expr::Eq(l, r)
+            | Expr::Ne(l, r)
+            | Expr::Lt(l, r)
+            | Expr::Le(l, r)
+            | Expr::Gt(l, r)
+            | Expr::Ge(l, r)
+            | Expr::SLt(l, r)
+            | Expr::SLe(l, r)
+            | Expr::SGt(l, r)
+            | Expr::SGe(l, r)
+            | Expr::And(l, r)
+            | Expr::Or(l, r) => Some((l, r)),
+            Expr::Arg(_)
+            | Expr::Const(_)
+            | Expr::Select { .. }
+            | Expr::ArrayGet { .. }
+            | Expr::Guard { .. } => None,
+        }
+    }
+
+    /// Every direct subexpression, without allocating. `ArrayGet` yields its
+    /// index first, then its elements.
+    pub fn children(&self) -> impl Iterator<Item = &Expr> {
+        let (fixed, rest): ([Option<&Expr>; 3], &[Expr]) = match self {
+            Expr::Arg(_) | Expr::Const(_) => ([None; 3], &[]),
+            Expr::Select {
+                condition,
+                then_branch,
+                else_branch,
+            } => ([Some(condition), Some(then_branch), Some(else_branch)], &[]),
+            Expr::ArrayGet { elements, index } => ([Some(index), None, None], elements),
+            Expr::Guard { condition, value } => ([Some(condition), Some(value), None], &[]),
+            binary => {
+                let (l, r) = binary.operands().expect("every other node is binary");
+                ([Some(l), Some(r), None], &[])
+            }
+        };
+        fixed.into_iter().flatten().chain(rest)
+    }
+
     /// Evaluates the expression given input arguments.
     /// All arithmetic operations enforce strict wrapping semantics (modulo 2^32).
     pub fn eval(&self, args: &[u32]) -> u32 {
@@ -146,18 +200,9 @@ impl Expr {
         let value = match self {
             Expr::Arg(idx) => arg(*idx as usize).ok_or(Trap::MissingArgument(*idx))?,
             Expr::Const(val) => *val,
-            Expr::Add(lhs, rhs) => {
-                let (l, r) = pair(lhs, rhs)?;
-                l.wrapping_add(r)
-            }
-            Expr::Sub(lhs, rhs) => {
-                let (l, r) = pair(lhs, rhs)?;
-                l.wrapping_sub(r)
-            }
-            Expr::Mul(lhs, rhs) => {
-                let (l, r) = pair(lhs, rhs)?;
-                l.wrapping_mul(r)
-            }
+            Expr::Add(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| l.wrapping_add(r))?,
+            Expr::Sub(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| l.wrapping_sub(r))?,
+            Expr::Mul(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| l.wrapping_mul(r))?,
             Expr::Div(lhs, rhs) => {
                 let (l, r) = pair(lhs, rhs)?;
                 l.checked_div(r).ok_or(Trap::DivisionByZero)?
@@ -169,21 +214,11 @@ impl Expr {
             Expr::SDiv(lhs, rhs) => signed_op(lhs, rhs, i64::checked_div)?,
             Expr::SRem(lhs, rhs) => signed_op(lhs, rhs, i64::checked_rem)?,
             Expr::Shl(lhs, rhs) => {
-                let (l, r) = pair(lhs, rhs)?;
-                l.wrapping_shl((r & u64::from(bits - 1)) as u32)
+                pair(lhs, rhs).map(|(l, r)| l.wrapping_shl((r & u64::from(bits - 1)) as u32))?
             }
-            Expr::BitAnd(lhs, rhs) => {
-                let (l, r) = pair(lhs, rhs)?;
-                l & r
-            }
-            Expr::BitOr(lhs, rhs) => {
-                let (l, r) = pair(lhs, rhs)?;
-                l | r
-            }
-            Expr::BitXor(lhs, rhs) => {
-                let (l, r) = pair(lhs, rhs)?;
-                l ^ r
-            }
+            Expr::BitAnd(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| l & r)?,
+            Expr::BitOr(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| l | r)?,
+            Expr::BitXor(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| l ^ r)?,
             Expr::Eq(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| flag(l == r))?,
             Expr::Ne(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| flag(l != r))?,
             Expr::Lt(lhs, rhs) => pair(lhs, rhs).map(|(l, r)| flag(l < r))?,

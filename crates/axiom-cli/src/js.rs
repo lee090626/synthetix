@@ -540,25 +540,13 @@ fn any_length_wrapper(
         }
     }
     let zero = if wide { "0n" } else { "0" };
-    let item_args: Vec<String> = rule
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, (_, list))| {
-            if *list {
-                format!("p{i}[i]")
-            } else {
-                format!("p{i}")
-            }
-        })
-        .collect();
+    let (item_args, mut core_args) = crate::js::any_length_args(rule, &names, "i");
     let (mut loop_body, mut second_loop) = (String::new(), String::new());
     let mut sums = String::new();
     for (k, (item, fold)) in rule.items.iter().zip(&rule.folds).enumerate() {
         sums += &format!("  let sum{} = {zero};\n", k + 1);
         // An item taking list totals (`sum(w / sum(w))`) runs in a second loop.
-        let mut args = item_args.clone();
-        args.extend(rule.uses[k].iter().map(|j| format!("sum{}", j + 1)));
+        let args = crate::js::item_args_with_sums(rule, &item_args, k);
         // Inlined when the item is in this module with as many inputs as args:
         // no call per item.
         let (pre, value) = match items.get(item.as_str()) {
@@ -582,25 +570,11 @@ fn any_length_wrapper(
             }
             axiom_parser::Fold::Min | axiom_parser::Fold::Max => format!(
                 "    {{\n{pre}    const v = {value}; if (i === 0 || v {} sum{1}) sum{1} = v;\n    }}\n",
-                if *fold == axiom_parser::Fold::Min {
-                    "<"
-                } else {
-                    ">"
-                },
+                crate::js::fold_keeps(fold),
                 k + 1
             ),
         };
     }
-    let mut core_args: Vec<String> = if rule.each {
-        item_args.clone()
-    } else {
-        rule.params
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, list))| !*list)
-            .map(|(i, _)| format!("p{i}"))
-            .collect()
-    };
     core_args.push(if wide { "BigInt(n)".into() } else { "n".into() });
     if rule.position {
         core_args.push(if wide {
@@ -814,6 +788,60 @@ fn inline_item(
     }
     let (body, value) = body_parts(item, &vars, candidate, guard)?;
     Ok((format!("{binds}{body}"), value))
+}
+
+/// The argument lists of an any-length wrapper, given each input's name and
+/// the loop index: what an item rule takes (a list input read at `index`),
+/// and the core's leading arguments (all of those for `each`, else the plain
+/// inputs).
+pub(crate) fn any_length_args(
+    rule: &axiom_parser::ListRule,
+    names: &[String],
+    index: &str,
+) -> (Vec<String>, Vec<String>) {
+    let item_args: Vec<String> = rule
+        .params
+        .iter()
+        .zip(names)
+        .map(|((_, list), name)| {
+            if *list {
+                format!("{name}[{index}]")
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    let core_args = if rule.each {
+        item_args.clone()
+    } else {
+        rule.params
+            .iter()
+            .zip(names)
+            .filter(|((_, list), _)| !*list)
+            .map(|(_, name)| name.clone())
+            .collect()
+    };
+    (item_args, core_args)
+}
+
+/// The arguments of item `k`: the item arguments, then the list totals it uses.
+pub(crate) fn item_args_with_sums(
+    rule: &axiom_parser::ListRule,
+    item_args: &[String],
+    k: usize,
+) -> Vec<String> {
+    let mut args = item_args.to_vec();
+    args.extend(rule.uses[k].iter().map(|j| format!("sum{}", j + 1)));
+    args
+}
+
+/// The comparison that keeps the running `min` or `max`.
+pub(crate) fn fold_keeps(fold: &axiom_parser::Fold) -> &'static str {
+    if *fold == axiom_parser::Fold::Min {
+        "<"
+    } else {
+        ">"
+    }
 }
 
 #[cfg(test)]
