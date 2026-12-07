@@ -6,7 +6,7 @@
 //! and clears it when a proof fails: at the app's root that would be the
 //! app's own build output.
 
-use std::{fs, path::Path};
+use std::{fs, io::Write as _, path::Path};
 
 use crate::web;
 
@@ -52,6 +52,12 @@ pub fn init_command(args: &[String]) -> Result<(), String> {
     };
 
     let root = app.join(folder);
+    // A link named like the folder would carry the files out of the app.
+    if fs::symlink_metadata(&root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!(
+            "{folder} is a link; init writes only into a real folder of this app"
+        ));
+    }
     if root.exists()
         && fs::read_dir(&root)
             .map_err(|error| format!("cannot read {folder}: {error}"))?
@@ -70,7 +76,12 @@ pub fn init_command(args: &[String]) -> Result<(), String> {
         ("synthetix.toml", config.as_str()),
         ("rules.ax", STARTER_RULES),
     ] {
-        fs::write(root.join(name), contents)
+        // `create_new`: never follow or replace a file that appeared meanwhile.
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join(name))
+            .and_then(|mut file| file.write_all(contents.as_bytes()))
             .map_err(|error| format!("cannot write {folder}/{name}: {error}"))?;
     }
 
@@ -84,18 +95,22 @@ pub fn init_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// One plain folder name inside the app, so init never writes elsewhere.
+/// One plain folder name inside the app (letters, digits, `_`, `-`), so init
+/// never writes elsewhere and the printed import lines stay valid.
 fn check_folder_name(folder: &str) -> Result<(), String> {
-    let plain = !folder.is_empty()
-        && folder != "."
-        && folder != ".."
-        && !folder.contains(['/', '\\', ':'])
-        && !folder.starts_with('.');
+    let plain = folder
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
+        && folder
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if plain {
         Ok(())
     } else {
         Err(format!(
-            "folder must be a plain name inside this app, such as `rules`: {folder}"
+            "folder must be a plain name inside this app (letters, digits, _ and -), such as `rules`: {:?}",
+            folder
         ))
     }
 }
@@ -168,8 +183,12 @@ fn usage(emit: &str, folder: &str, app: &Path) -> Vec<String> {
 
 /// The `module` path from `go.mod`, or a placeholder when there is none.
 fn go_module(app: &Path) -> String {
-    fs::read_to_string(app.join("go.mod"))
+    // Only a small regular file: a go.mod linked to a device must not hang init.
+    let path = app.join("go.mod");
+    fs::metadata(&path)
         .ok()
+        .filter(|meta| meta.is_file() && meta.len() <= 64 * 1024)
+        .and_then(|_| fs::read_to_string(&path).ok())
         .and_then(|text| {
             text.lines().find_map(|line| {
                 let mut words = line.split_whitespace();

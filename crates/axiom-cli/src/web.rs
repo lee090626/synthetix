@@ -133,8 +133,7 @@ fn library_files() -> impl Iterator<Item = &'static str> {
     EMITS.iter().flat_map(|e| e.files.iter().copied())
 }
 
-/// Static build; `emit` adds library files for the proven rules. Without it,
-/// the project's own `emit = "..."` setting, if any, picks the language.
+/// Static build; `emit` adds library files for the proven rules.
 pub fn build_with_options(
     config_path: &Path,
     output_dir: &Path,
@@ -142,16 +141,8 @@ pub fn build_with_options(
     lean: bool,
 ) -> Result<BuildResult, String> {
     let mut cache = VerificationCache::default();
-    let result = axiom_project::load(config_path).and_then(|project| {
-        let emit = match (emit, project.config.emit.as_deref()) {
-            (Some(emit), _) => Some(emit),
-            (None, Some(name)) => Some(
-                emit_named(name).map_err(|error| format!("{}: {error}", config_path.display()))?,
-            ),
-            (None, None) => None,
-        };
-        build_project(&project, output_dir, &mut cache, false, emit, lean)
-    });
+    let result = axiom_project::load(config_path)
+        .and_then(|project| build_project(&project, output_dir, &mut cache, false, emit, lean));
     if result.is_err() {
         remove_verified_outputs(output_dir)?;
     }

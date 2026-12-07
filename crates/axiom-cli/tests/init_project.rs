@@ -117,12 +117,33 @@ fn unknown_app_and_unsafe_folders_are_refused() {
         "{init:?}"
     );
 
-    for folder in ["../outside", "/tmp/x", ".", "..", ".hidden", "a/b"] {
+    for folder in [
+        "../outside",
+        "/tmp/x",
+        ".",
+        "..",
+        ".hidden",
+        "a/b",
+        "a\"b",
+        "a b",
+        "",
+    ] {
         let out = axiom(&dir, &["init", folder, "--emit", "js"]);
         assert!(!out.status.success(), "{folder}: {out:?}");
         assert!(stderr(&out).contains("plain name"), "{folder}: {out:?}");
     }
     assert!(!dir.parent().unwrap().join("outside").exists());
+
+    #[cfg(unix)]
+    {
+        let outside = app("linked-target", &[]);
+        std::os::unix::fs::symlink(&outside, dir.join("rules")).unwrap();
+        let linked = axiom(&dir, &["init", "--emit", "js"]);
+        assert!(!linked.status.success(), "{linked:?}");
+        assert!(stderr(&linked).contains("is a link"), "{linked:?}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir_all(&outside).unwrap();
+    }
 
     let bad = axiom(&dir, &["init", "--emit", "cobol"]);
     assert!(!bad.status.success());
@@ -149,6 +170,6 @@ fn unknown_emit_setting_names_the_settings_file() {
     assert!(!build.status.success());
     let error = stderr(&build);
     assert!(error.contains("synthetix.toml"), "{error}");
-    assert!(error.contains("unknown emit target: cobol"), "{error}");
+    assert!(error.contains("unknown emit setting \"cobol\""), "{error}");
     fs::remove_dir_all(&dir).unwrap();
 }

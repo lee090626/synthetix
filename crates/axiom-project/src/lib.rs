@@ -353,6 +353,11 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// The `[project]` settings alone, without loading the modules.
+pub fn read_config(path: impl AsRef<Path>) -> Result<ProjectConfig, String> {
+    parse_config(path.as_ref())
+}
+
 fn parse_config(path: &Path) -> Result<ProjectConfig, String> {
     let contents = fs::read_to_string(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;

@@ -269,6 +269,18 @@ fn build_command(args: &[String]) -> Result<(), String> {
         let root = config
             .parent()
             .ok_or_else(|| "cannot determine project root".to_string())?;
+        // Without `--emit`, the project's own `emit = "..."` setting picks the language.
+        if emit.is_none()
+            && let Some(name) = axiom_project::read_config(&config)?.emit
+        {
+            emit = Some(web::emit_named(&name).map_err(|_| {
+                format!(
+                    "{}: unknown emit setting {:?} (supported: js, rust, python, go)",
+                    config.display(),
+                    name
+                )
+            })?);
+        }
         return web::build_with_options(&config, &root.join("dist"), emit, lean).map(|_| ());
     }
     let options = parse_build_args(args)?;
