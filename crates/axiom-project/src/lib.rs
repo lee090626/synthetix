@@ -1416,7 +1416,15 @@ fn bind(
             nested,
         );
     }
-    collect_names(scope, &mut taken);
+    // Only parameters the scope reads can be captured; drop the rest so an
+    // argument for an unused parameter does not force a rename.
+    let mut in_scope = HashSet::new();
+    collect_names(scope, &mut in_scope);
+    nested.retain(|name, _| in_scope.contains(name));
+    let mut taken = in_scope;
+    for value in nested.values() {
+        collect_names(value, &mut taken);
+    }
     taken.extend(binders.iter().map(|binder| (*binder).clone()));
     let mut names = Vec::with_capacity(binders.len());
     for binder in binders {
@@ -2319,7 +2327,8 @@ mod tests {
                 Box::new(ident("t")),
             )),
         );
-        let values = HashMap::from([("a".to_string(), ident("x"))]);
+        // `b` is not read inside the `let`, so its argument `t` cannot be captured.
+        let values = HashMap::from([("a".to_string(), ident("x")), ("b".to_string(), ident("t"))]);
         assert_eq!(
             substitute(&body, &values),
             SpecExpr::Let(
