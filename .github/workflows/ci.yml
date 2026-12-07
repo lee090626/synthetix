@@ -63,6 +63,19 @@ jobs:
         if: matrix.doctests
         run: cargo test --locked --workspace --doc
 
+  # Branch protection requires a check with this name; it passes only when
+  # formatting and every test shard passed.
+  tests-done:
+    name: fmt + workspace tests
+    if: always()
+    needs: [fmt, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require fmt and every test shard
+        run: |
+          test "${{ needs.fmt.result }}" = success
+          test "${{ needs.test.result }}" = success
+
   lean:
     name: lean proofs
     runs-on: ubuntu-latest
@@ -94,6 +107,40 @@ jobs:
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$(cat proofs/lean/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # Lean is deterministic: a file it accepted once with this toolchain is
+      # accepted again. Files accepted on main are remembered by the hash of
+      # their text and Lean's version, so an unchanged proof (split-bill's
+      # `leftover` takes 2.5-4.5 min) is not checked again. Only main saves.
+      - name: Restore accepted Lean proofs
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/lean-accepted
+          key: lean-accepted-${{ hashFiles('proofs/lean/lean-toolchain') }}-${{ github.sha }}
+          restore-keys: lean-accepted-${{ hashFiles('proofs/lean/lean-toolchain') }}-
+      - name: Put the remembering lean wrapper first on PATH
+        run: |
+          shim="$RUNNER_TEMP/lean-shim"
+          mkdir -p "$shim"
+          cat > "$shim/lean" <<'SHIM'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          real="$HOME/.elan/bin/lean"
+          if [ "$#" -eq 1 ] && [ -f "$1" ]; then
+            key=$({ "$real" --version; cat "$1"; } | sha256sum | cut -d' ' -f1)
+            mark="$HOME/.cache/lean-accepted/$key"
+            if [ -e "$mark" ]; then
+              echo "lean: $1 was accepted before ($key)" >&2
+              exit 0
+            fi
+            "$real" "$1"
+            mkdir -p "$(dirname "$mark")"
+            touch "$mark"
+            exit 0
+          fi
+          exec "$real" "$@"
+          SHIM
+          chmod +x "$shim/lean"
+          echo "$shim" >> "$GITHUB_PATH"
       - name: Build axiom
         run: cargo build --locked -p axiom-cli
       # Every example rule must be proven by Lean, not only by Z3 (issue #211).
@@ -121,3 +168,9 @@ jobs:
           dirs=$(for config in examples/*/synthetix.toml; do dirname "$config"; done)
           test -n "$dirs"
           printf '%s\n' $dirs | xargs -P "$(nproc)" -I{} bash -c 'prove "$1"' _ {}
+      - name: Save accepted Lean proofs
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/lean-accepted
+          key: lean-accepted-${{ hashFiles('proofs/lean/lean-toolchain') }}-${{ github.sha }}

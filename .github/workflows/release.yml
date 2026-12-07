@@ -42,6 +42,7 @@ jobs:
             args: -E 'test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries)'
           - shard: rest-1
             args: -E 'not (test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries))' --partition count:1/2
+            doctests: true
           - shard: rest-2
             args: -E 'not (test(=int_check::tests::never_overclaims_unsat_on_random_queries) | binary(=example_boundaries))' --partition count:2/2
     steps:
@@ -55,6 +56,9 @@ jobs:
         uses: taiki-e/install-action@nextest
       - name: Run tests
         run: cargo nextest run --locked --workspace ${{ matrix.args }}
+      - name: Run doctests
+        if: matrix.doctests
+        run: cargo test --locked --workspace --doc
 
   build-cli:
     name: Build ${{ matrix.platform }}
