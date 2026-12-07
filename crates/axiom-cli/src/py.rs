@@ -382,25 +382,13 @@ fn any_length_wrapper(
             );
         }
     }
-    let item_args: Vec<String> = rule
-        .params
-        .iter()
-        .zip(&names)
-        .map(|((_, list), name)| {
-            if *list {
-                format!("{name}[_i]")
-            } else {
-                name.clone()
-            }
-        })
-        .collect();
+    let (item_args, mut core_args) = crate::js::any_length_args(rule, &names, "_i");
     let mut sums = String::new();
     let (mut body, mut second_loop) = (String::new(), String::new());
     for (k, (item, fold)) in rule.items.iter().zip(&rule.folds).enumerate() {
         sums += &format!("    sum{} = 0\n", k + 1);
         // An item taking list totals (`sum(w / sum(w))`) runs in a second loop.
-        let mut args = item_args.clone();
-        args.extend(rule.uses[k].iter().map(|j| format!("sum{}", j + 1)));
+        let args = crate::js::item_args_with_sums(rule, &item_args, k);
         // Inlined when the item is in this module with as many inputs as args:
         // no call per item.
         let (pre, value) = match items.get(item.as_str()) {
@@ -425,25 +413,11 @@ fn any_length_wrapper(
             axiom_parser::Fold::Sum => format!("{pre}        sum{} += {value}\n", k + 1),
             axiom_parser::Fold::Min | axiom_parser::Fold::Max => format!(
                 "{pre}        _v = {value}\n        if _i == 0 or _v {} sum{1}:\n            sum{1} = _v\n",
-                if *fold == axiom_parser::Fold::Min {
-                    "<"
-                } else {
-                    ">"
-                },
+                crate::js::fold_keeps(fold),
                 k + 1
             ),
         };
     }
-    let mut core_args: Vec<String> = if rule.each {
-        item_args.clone()
-    } else {
-        rule.params
-            .iter()
-            .zip(&names)
-            .filter(|((_, list), _)| !*list)
-            .map(|(_, name)| name.clone())
-            .collect()
-    };
     core_args.push("_n".into());
     if rule.position {
         core_args.push("_i + 1".into());

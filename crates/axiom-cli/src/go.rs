@@ -450,34 +450,18 @@ fn any_length_wrapper(
             params.push(format!("{} {ty}", names[i]));
         }
     }
-    let item_args: Vec<String> = rule
-        .params
-        .iter()
-        .zip(&names)
-        .map(|((_, list), name)| {
-            if *list {
-                format!("{name}[_i]")
-            } else {
-                name.clone()
-            }
-        })
-        .collect();
+    let (item_args, mut core_args) = crate::js::any_length_args(rule, &names, "_i");
     let mut sums = String::new();
     let (mut body, mut second_loop) = (String::new(), String::new());
     for (k, (item, fold)) in rule.items.iter().zip(&rule.folds).enumerate() {
         sums += &format!("\tvar sum{} {ty}\n", k + 1);
         // An item taking list totals (`sum(w / sum(w))`) runs in a second loop.
-        let mut args = item_args.clone();
-        args.extend(rule.uses[k].iter().map(|j| format!("sum{}", j + 1)));
+        let args = crate::js::item_args_with_sums(rule, &item_args, k);
         let step = match fold {
             axiom_parser::Fold::Sum => format!("sum{} += v", k + 1),
             axiom_parser::Fold::Min | axiom_parser::Fold::Max => format!(
                 "if _i == 0 || v {} sum{1} {{\n\t\t\t\tsum{1} = v\n\t\t\t}}",
-                if *fold == axiom_parser::Fold::Min {
-                    "<"
-                } else {
-                    ">"
-                },
+                crate::js::fold_keeps(fold),
                 k + 1
             ),
         };
@@ -492,16 +476,6 @@ fn any_length_wrapper(
             args.join(", "),
         );
     }
-    let mut core_args: Vec<String> = if rule.each {
-        item_args.clone()
-    } else {
-        rule.params
-            .iter()
-            .zip(&names)
-            .filter(|((_, list), _)| !*list)
-            .map(|(_, name)| name.clone())
-            .collect()
-    };
     core_args.push(format!("{ty}(n)"));
     if rule.position {
         core_args.push(format!("{ty}(_i + 1)"));
