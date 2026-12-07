@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Calling a rule from another file in the old internal syntax (`AXIOM_LEGACY_SYNTAX=1`) now inlines the call correctly. Before, a `let` in the called rule that reused a parameter name, or a `let`/`for` name that matched a name in the caller's argument, changed the meaning of the inlined body, so valid callers failed with COUNTEREXAMPLE. A call whose called rule reads `.length` of an array parameter reported `unknown identifier` instead of the real limitation, that arrays cannot be passed between rules yet. Rules in the current syntax were not affected.
+
 ## 6.1.0 - 2026-12-07
 
 A minor release that adds `axiom init`, which sets up proven rules inside an app you already have, in that app's language. Projects that build today build the same way, and the language's syntax and verification results are unchanged.
