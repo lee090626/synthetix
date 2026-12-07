@@ -644,6 +644,18 @@ Use `axiom run file.ax -- <inputs>` to try a single rule, and
 
 ## Using rules from JavaScript, TypeScript, Rust, Python or Go
 
+To add rules to an app you already have, run `axiom init` in the app's root
+folder. It reads which language the app uses (`package.json`, `Cargo.toml`,
+`pyproject.toml`, `setup.py`, `requirements.txt` or `go.mod`), creates a
+`rules/` folder with two starter rules, and prints the import line for that
+language, with your Go module path where there is one. `rules/synthetix.toml`
+keeps the language as `emit = "js"` (or `rust`, `python`, `go`), so a plain
+`axiom build` in `rules/` writes the library; `--emit` on the command line
+overrides it. If the folder names more than one language, or none, choose one
+with `axiom init --emit <language>`. `axiom init <folder>` uses another folder
+name. The rules have their own folder because a build clears its `dist/` when
+a proof fails, which must not be your app's own `dist/`.
+
 `axiom build --emit js` also writes `dist/contracts.js` and `dist/contracts.d.ts`,
 one function per proven rule. A rule with a list answer takes and returns arrays:
 

@@ -18,6 +18,9 @@ pub struct ProjectConfig {
     pub root: PathBuf,
     pub entry: PathBuf,
     pub target: String,
+    /// `emit = "js"`: the language `axiom build` writes library files for
+    /// when no `--emit` flag is given. Checked by the CLI, which knows the names.
+    pub emit: Option<String>,
     pub storage_schema_version: u32,
 }
 
@@ -360,6 +363,7 @@ fn parse_config(path: &Path) -> Result<ProjectConfig, String> {
     let mut in_project = false;
     let mut entry = None;
     let mut target = None;
+    let mut emit = None;
     let mut storage_schema_version = 1;
 
     for (index, raw_line) in contents.lines().enumerate() {
@@ -386,6 +390,7 @@ fn parse_config(path: &Path) -> Result<ProjectConfig, String> {
         match key.trim() {
             "entry" => entry = Some(value.to_string()),
             "target" => target = Some(value.to_string()),
+            "emit" => emit = Some(value.to_string()),
             "storage_schema_version" => {
                 storage_schema_version = value.parse().map_err(|_| {
                     format!(
@@ -431,6 +436,7 @@ fn parse_config(path: &Path) -> Result<ProjectConfig, String> {
         root,
         entry,
         target,
+        emit,
         storage_schema_version,
     })
 }

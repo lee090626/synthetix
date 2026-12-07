@@ -49,6 +49,10 @@ For the browser workflow, create `synthetix.toml` with an `entry` file and run
 `axiom dev`. This starts the local web development server and watches the
 imported `.ax` files.
 
+To add rules to an existing JavaScript/TypeScript, Rust, Python or Go app,
+run `axiom init` in the app's root folder; it creates `rules/` set up for that
+language and prints the import line to use.
+
 Start a new project from the web counter template:
 
 ```bash
