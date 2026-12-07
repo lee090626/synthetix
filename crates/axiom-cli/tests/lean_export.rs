@@ -164,3 +164,44 @@ fn a_rule_lean_cannot_take_fails_the_build() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("Lean did not prove f"));
 }
+
+/// A split proof that Lean rejects is not the final word: the whole proof
+/// decides (a timeout inside one case can surface as an ordinary error). The
+/// fake `lean` rejects split proofs (`rcases`) and accepts whole ones.
+#[cfg(unix)]
+#[test]
+fn a_rejected_split_proof_falls_back_to_the_whole_proof() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/split-bill");
+    let dir = std::env::temp_dir().join(format!("axiom-lean-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["synthetix.toml", "main.ax", "split.ax"] {
+        std::fs::copy(root.join(name), dir.join(name)).unwrap();
+    }
+    let lean = bin.join("lean");
+    std::fs::write(
+        &lean,
+        "#!/bin/sh\nif grep -q rcases \"$1\"; then echo \"error: unsolved goals\"; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&lean, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(["build", "--lean"])
+        .current_dir(&dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("lean: leftover PROVED"), "{stdout}");
+    // The whole proof is what was checked last.
+    let written = std::fs::read_to_string(dir.join("dist/lean/leftover.lean")).unwrap();
+    assert!(!written.contains("rcases"), "{written}");
+}
