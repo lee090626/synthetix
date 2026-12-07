@@ -2,7 +2,7 @@
   "name": "synthetix-vscode",
   "displayName": "Tenet",
   "description": "Build and run Synthetix .ax web projects with verified logic.",
-  "version": "6.1.0",
+  "version": "6.1.1",
   "publisher": "synthetix-lang",
   "license": "MIT OR Apache-2.0",
   "engines": {
