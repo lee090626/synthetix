@@ -901,27 +901,10 @@ fn page_json(linked: &LinkedPage, root: &Path, storage_schema_version: u32) -> S
         .reducers
         .iter()
         .map(|reducer| {
-            let updates = reducer
-                .updates
-                .iter()
-                .map(|update| {
-                    format!(
-                        "{{\"state\":{},\"function\":{},\"args\":[{}]}}",
-                        json_string(&update.state),
-                        json_string(&update.function),
-                        update
-                            .args
-                            .iter()
-                            .map(|arg| expr_json(arg).unwrap_or_else(|error| error_json(&error)))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    )
-                })
-                .collect::<Vec<_>>();
             format!(
                 "{{\"name\":{},\"updates\":[{}]}}",
                 json_string(&reducer.name),
-                updates.join(",")
+                reducer_updates_json(&reducer.updates)
             )
         })
         .collect::<Vec<_>>();
@@ -1005,36 +988,13 @@ fn element_json(
             json_string(label),
             json_string(state),
             json_string(function),
-            args.iter()
-                .map(|arg| expr_json(arg).unwrap_or_else(|error| error_json(&error)))
-                .collect::<Vec<_>>()
-                .join(",")
+            args_json(args)
         ),
         PageElement::RunReducer { label, reducer } => {
             let updates = reducers
                 .iter()
                 .find(|candidate| candidate.name == *reducer)
-                .map(|candidate| {
-                    candidate
-                        .updates
-                        .iter()
-                        .map(|update| {
-                            format!(
-                                "{{\"state\":{},\"function\":{},\"args\":[{}]}}",
-                                json_string(&update.state),
-                                json_string(&update.function),
-                                update
-                                    .args
-                                    .iter()
-                                    .map(|arg| expr_json(arg)
-                                        .unwrap_or_else(|error| error_json(&error)))
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
+                .map(|candidate| reducer_updates_json(&candidate.updates))
                 .unwrap_or_default();
             format!(
                 "{{\"kind\":\"reducer\",\"label\":{},\"event\":{},\"updates\":[{}]}}",
@@ -1084,6 +1044,31 @@ fn element_json(
             format!("{{\"kind\":\"text\",\"text\":{}}}", json_string(name))
         }
     }
+}
+
+/// JSON for a reducer's updates, without the surrounding brackets.
+fn reducer_updates_json(updates: &[axiom_parser::ReducerUpdate]) -> String {
+    updates
+        .iter()
+        .map(|update| {
+            format!(
+                "{{\"state\":{},\"function\":{},\"args\":[{}]}}",
+                json_string(&update.state),
+                json_string(&update.function),
+                args_json(&update.args)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// JSON for call arguments, without the surrounding brackets.
+/// An argument that cannot be encoded becomes an error object.
+fn args_json(args: &[SpecExpr]) -> String {
+    args.iter()
+        .map(|arg| expr_json(arg).unwrap_or_else(|error| error_json(&error)))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Choice values as text, in order (a value's text, not its quotes).
@@ -1855,6 +1840,35 @@ mod tests {
         ))
     }
 
+    /// Writes a `synthetix.toml` for a web project in `root` and returns its path.
+    fn write_web_config(root: &Path, entry: &str) -> PathBuf {
+        let config = root.join("synthetix.toml");
+        fs::write(
+            &config,
+            format!("[project]\nentry = \"{entry}\"\ntarget = \"web\"\n"),
+        )
+        .unwrap();
+        config
+    }
+
+    /// Runs `script` with Node.js and returns its stdout; panics with `what` and stderr on failure.
+    fn run_node(script: &str, env: &[(&str, &Path)], what: &str) -> String {
+        let mut command = std::process::Command::new("node");
+        command.arg("-e").arg(script);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let result = command
+            .output()
+            .expect("Node.js is required to execute the generated browser runtime");
+        assert!(
+            result.status.success(),
+            "{what}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    }
+
     fn write_import_graph(root: &Path) -> PathBuf {
         fs::create_dir_all(root).unwrap();
         fs::write(
@@ -1882,12 +1896,7 @@ mod tests {
             "import { a } from \"./a.ax\";\nimport { independent } from \"./independent.ax\";\ncontract root(x: u32) -> u32 { ensures result == a(x); }\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        fs::write(
-            &config,
-            "[project]\nentry = \"entry.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "entry.ax");
         config
     }
 
@@ -2092,12 +2101,7 @@ mod tests {
             "import { positive } from \"./positive.ax\";\ncontract value(x: u32) -> u32 { requires x > 0; ensures result == positive(x); }\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        fs::write(
-            &config,
-            "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "main.ax");
         let mut cache = VerificationCache::default();
         let options = axiom_synth::SynthesisOptions::default();
         compile_cached(&config, &mut cache, options, VERIFIED_SEMANTICS_VERSION).unwrap();
@@ -2214,13 +2218,7 @@ mod tests {
 
     #[test]
     fn production_build_verifies_nested_contract_chains_at_depth_1_2_4_8() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-summary-depth-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-summary-depth");
         fs::create_dir_all(&root).unwrap();
         for depth in [1, 2, 4, 8] {
             let project_dir = root.join(format!("depth-{depth}"));
@@ -2262,13 +2260,7 @@ mod tests {
 
     #[test]
     fn build_shows_source_fingerprint_matching_proof() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-fingerprint-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-fingerprint");
         fs::create_dir_all(&root).unwrap();
         let entry = root.join("entry.ax");
         fs::write(
@@ -2276,12 +2268,7 @@ mod tests {
             "contract id(value: u32) -> u32 { ensures result == value; }\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        fs::write(
-            &config,
-            "[project]\nentry = \"entry.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "entry.ax");
         let output = root.join("dist");
         let fingerprint = |output: &Path| {
             let proof = fs::read_to_string(output.join("app.proof.json")).unwrap();
@@ -2319,13 +2306,7 @@ mod tests {
 
     #[test]
     fn production_build_reports_middle_callee_precondition_without_wasm() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-middle-precondition-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-middle-precondition");
         fs::create_dir_all(&root).unwrap();
         fs::write(
             root.join("entry.ax"),
@@ -2334,12 +2315,7 @@ mod tests {
              contract root(value: u32) -> u32 { requires value > 0; ensures result == middle(value); }\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        fs::write(
-            &config,
-            "[project]\nentry = \"entry.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "entry.ax");
 
         let output = root.join("dist");
         let error = build(&config, &output).unwrap_err();
@@ -2486,13 +2462,7 @@ mod tests {
             response
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-dev-live-reload-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("dev-live-reload");
         std::fs::create_dir_all(&root).unwrap();
         let source = root.join("main.ax");
         let config = root.join("synthetix.toml");
@@ -2833,25 +2803,14 @@ mod tests {
 
     #[test]
     fn static_bundle_is_reproducible_and_uses_public_environment_config() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-static-bundle-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("static-bundle");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("main.ax"),
             "contract increment(x: u32) -> u32 { ensures result == x +% 1; }\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        std::fs::write(
-            &config,
-            "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "main.ax");
         let first = root.join("first");
         let second = root.join("second");
         build(&config, &first).unwrap();
@@ -2923,21 +2882,16 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
     String(answered.length === 0)].join('|'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .env("AXIOM_TEST_CONFIG", first.join("app.config.js"))
-            .env("AXIOM_TEST_JS", first.join("app.js"))
-            .env("AXIOM_TEST_WASM", first.join("app.wasm"))
-            .output()
-            .expect("Node.js is required to execute the generated static bundle");
-        assert!(
-            result.status.success(),
-            "static bundle runtime failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
         assert_eq!(
-            String::from_utf8(result.stdout).unwrap(),
+            run_node(
+                script,
+                &[
+                    ("AXIOM_TEST_CONFIG", &first.join("app.config.js")),
+                    ("AXIOM_TEST_JS", &first.join("app.js")),
+                    ("AXIOM_TEST_WASM", &first.join("app.wasm")),
+                ],
+                "static bundle runtime failed",
+            ),
             "staging|https://api.example.invalid|https://api.example.invalid|true"
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -2945,13 +2899,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 
     #[test]
     fn project_build_path_verifies_imported_requires_from_summaries() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-composition-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-composition");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("positive.ax"),
@@ -2964,12 +2912,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
             "import { positive } from \"./positive.ax\";\ncontract total(value: u32) -> u32 {\n requires value > 0;\n ensures result == positive(value);\n}\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        std::fs::write(
-            &config,
-            "[project]\nentry = \"entry.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "entry.ax");
 
         let output = root.join("dist");
         build(&config, &output).unwrap();
@@ -3204,13 +3147,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
             );
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-browser-wasm-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("browser-wasm");
         std::fs::create_dir_all(&root).unwrap();
         let javascript_path = root.join("app.js");
         let wasm_path = root.join("app.wasm");
@@ -3317,19 +3254,14 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 }})().catch((error) => {{ console.error(error); process.exitCode = 1; }});
 "#
         );
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .env("AXIOM_TEST_JS", &javascript_path)
-            .env("AXIOM_TEST_WASM", &wasm_path)
-            .output()
-            .expect("Node.js is required to execute the generated browser runtime");
-        assert!(
-            result.status.success(),
-            "browser runtime failed: {}",
-            String::from_utf8_lossy(&result.stderr)
+        let output = run_node(
+            &script,
+            &[
+                ("AXIOM_TEST_JS", &javascript_path),
+                ("AXIOM_TEST_WASM", &wasm_path),
+            ],
+            "browser runtime failed",
         );
-        let output = String::from_utf8(result.stdout).unwrap();
         let mut lines = output.lines();
         let browser_results = lines
             .next()
@@ -3373,13 +3305,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 
     #[test]
     fn built_web_app_runs_input_state_verified_wasm_and_effect_runtime() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-runtime-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-runtime");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("main.ax"),
@@ -3403,12 +3329,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
              }\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        std::fs::write(
-            &config,
-            "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "main.ax");
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
@@ -3480,19 +3401,14 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   process.stdout.write([flow, invalid, precondition, effect, booleanFlow, failedEffect].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .env("AXIOM_TEST_JS", output.join("app.js"))
-            .env("AXIOM_TEST_WASM", output.join("app.wasm"))
-            .output()
-            .expect("Node.js is required to execute the generated browser runtime");
-        assert!(
-            result.status.success(),
-            "web runtime failed: {}",
-            String::from_utf8_lossy(&result.stderr)
+        let stdout = run_node(
+            script,
+            &[
+                ("AXIOM_TEST_JS", &output.join("app.js")),
+                ("AXIOM_TEST_WASM", &output.join("app.wasm")),
+            ],
+            "web runtime failed",
         );
-        let stdout = String::from_utf8(result.stdout).unwrap();
         let mut lines = stdout.lines();
         assert_eq!(lines.next(), Some("5|40|40"));
         assert_eq!(
@@ -3517,13 +3433,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
     fn todo_example_keeps_application_data_outside_verified_scalars() {
         let config = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/legacy/v3-todo-v31/synthetix.toml");
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-data-boundary-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-data-boundary");
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
@@ -3582,19 +3492,14 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   process.stdout.write([initial, completed].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .env("AXIOM_TEST_JS", output.join("app.js"))
-            .env("AXIOM_TEST_WASM", output.join("app.wasm"))
-            .output()
-            .expect("Node.js is required to execute the generated browser runtime");
-        assert!(
-            result.status.success(),
-            "Todo data boundary runtime failed: {}",
-            String::from_utf8_lossy(&result.stderr)
+        let stdout = run_node(
+            script,
+            &[
+                ("AXIOM_TEST_JS", &output.join("app.js")),
+                ("AXIOM_TEST_WASM", &output.join("app.wasm")),
+            ],
+            "Todo data boundary runtime failed",
         );
-        let stdout = String::from_utf8(result.stdout).unwrap();
         let mut lines = stdout.lines();
         assert_eq!(lines.next(), Some("Task|1|Task|false|Task"));
         assert_eq!(lines.next(), Some("true|Task|완료됨|true|none"));
@@ -3604,13 +3509,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 
     #[test]
     fn persisted_state_is_versioned_validated_and_migratable() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-persistence-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-persistence");
         std::fs::create_dir_all(&root).unwrap();
         let example =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/legacy/v3-todo-v31");
@@ -3763,19 +3662,14 @@ async function launch(storage, migration = null) {
     legacyResult, readFailure, writeResult, renamedResult].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .env("AXIOM_TEST_JS", output.join("app.js"))
-            .env("AXIOM_TEST_WASM", output.join("app.wasm"))
-            .output()
-            .expect("Node.js is required to execute the generated browser runtime");
-        assert!(
-            result.status.success(),
-            "persistence runtime failed: {}",
-            String::from_utf8_lossy(&result.stderr)
+        let stdout = run_node(
+            script,
+            &[
+                ("AXIOM_TEST_JS", &output.join("app.js")),
+                ("AXIOM_TEST_WASM", &output.join("app.wasm")),
+            ],
+            "persistence runtime failed",
         );
-        let stdout = String::from_utf8(result.stdout).unwrap();
         let mut lines = stdout.lines();
         assert_eq!(lines.next(), Some("2|draft,todos|false"));
         assert_eq!(lines.next(), Some("Task|Task|0|false"));
@@ -3809,25 +3703,14 @@ async function launch(storage, migration = null) {
                 "page expressions cannot call lookup_price; set a value with `x = lookup_price(...)`",
             ),
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "synthetix-web-effect-misuse-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            let root = temp_dir("web-effect-misuse");
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(
                 root.join("main.ax"),
                 format!("effect lookup_price(id: u32) -> u32\n{body}"),
             )
             .unwrap();
-            let config = root.join("synthetix.toml");
-            std::fs::write(
-                &config,
-                "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
-            )
-            .unwrap();
+            let config = write_web_config(&root, "main.ax");
             let error = build(&config, &root.join("dist")).unwrap_err();
             assert!(error.contains(message), "{error}");
             std::fs::remove_dir_all(root).unwrap();
@@ -3838,13 +3721,7 @@ async function launch(storage, migration = null) {
     /// state changes only when the answer is valid for its declared type.
     #[test]
     fn effect_buttons_commit_only_valid_host_answers() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-effect-button-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-effect-button");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("main.ax"),
@@ -3866,12 +3743,7 @@ async function launch(storage, migration = null) {
              \x20   count = double(count)\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        std::fs::write(
-            &config,
-            "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "main.ax");
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
@@ -3971,19 +3843,14 @@ const findButton = (node, label) => {
   process.stdout.write([noAdapterResult, appliedResult, outOfRangeResult, adapterFailedResult, supersededResult, pendingResult].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .env("AXIOM_TEST_JS", output.join("app.js"))
-            .env("AXIOM_TEST_WASM", output.join("app.wasm"))
-            .output()
-            .expect("Node.js is required to execute the generated browser runtime");
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+        let stdout = run_node(
+            script,
+            &[
+                ("AXIOM_TEST_JS", &output.join("app.js")),
+                ("AXIOM_TEST_WASM", &output.join("app.wasm")),
+            ],
+            "runtime",
         );
-        let stdout = String::from_utf8(result.stdout).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             stdout,
@@ -4001,13 +3868,7 @@ const findButton = (node, label) => {
 
     #[test]
     fn extern_requests_use_typed_adapters_outside_verified_wasm() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-extern-adapter-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-extern-adapter");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("api.ax"),
@@ -4030,12 +3891,7 @@ const findButton = (node, label) => {
              }\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        std::fs::write(
-            &config,
-            "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "main.ax");
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
@@ -4185,19 +4041,14 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
     staleResult, cancelResult, retryResult, partialResult].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .env("AXIOM_TEST_JS", output.join("app.js"))
-            .env("AXIOM_TEST_WASM", output.join("app.wasm"))
-            .output()
-            .expect("Node.js is required to execute the generated browser runtime");
-        assert!(
-            result.status.success(),
-            "extern adapter runtime failed: {}",
-            String::from_utf8_lossy(&result.stderr)
+        let stdout = run_node(
+            script,
+            &[
+                ("AXIOM_TEST_JS", &output.join("app.js")),
+                ("AXIOM_TEST_WASM", &output.join("app.wasm")),
+            ],
+            "extern adapter runtime failed",
         );
-        let stdout = String::from_utf8(result.stdout).unwrap();
         let mut lines = stdout.lines();
         assert_eq!(
             lines.next(),
@@ -4236,13 +4087,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 
     #[test]
     fn reducer_transitions_are_ordered_deterministic_and_atomic() {
-        let root = std::env::temp_dir().join(format!(
-            "synthetix-web-transition-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = temp_dir("web-transition");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("main.ax"),
@@ -4271,12 +4116,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
              }\n",
         )
         .unwrap();
-        let config = root.join("synthetix.toml");
-        std::fs::write(
-            &config,
-            "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
-        )
-        .unwrap();
+        let config = write_web_config(&root, "main.ax");
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
@@ -4340,19 +4180,14 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   process.stdout.write([success, [firstSequence, reversedSequence].join('|'), failure].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 "#;
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .env("AXIOM_TEST_JS", output.join("app.js"))
-            .env("AXIOM_TEST_WASM", output.join("app.wasm"))
-            .output()
-            .expect("Node.js is required to execute the generated browser runtime");
-        assert!(
-            result.status.success(),
-            "web transition runtime failed: {}",
-            String::from_utf8_lossy(&result.stderr)
+        let stdout = run_node(
+            script,
+            &[
+                ("AXIOM_TEST_JS", &output.join("app.js")),
+                ("AXIOM_TEST_WASM", &output.join("app.wasm")),
+            ],
+            "web transition runtime failed",
         );
-        let stdout = String::from_utf8(result.stdout).unwrap();
         let mut lines = stdout.lines();
         assert_eq!(lines.next(), Some("2|4|2|4|true|ordered|APPLIED|2"));
         assert_eq!(lines.next(), Some("3|4|3|6"));
