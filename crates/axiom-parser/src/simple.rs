@@ -200,6 +200,100 @@ impl Current {
     }
 }
 
+/// The block the loop is in, plus the `effect` flag. `Flow::of` reads them off
+/// the state, and only `route` decides from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    /// No block is open. `awaits_body`: the last top-level line was `effect`, which needs a body.
+    Idle { awaits_body: bool },
+    /// Inside a rule block.
+    Rule,
+    /// Inside a page. `click`: a `when ... is clicked` block is open.
+    Page { click: bool },
+}
+
+impl Flow {
+    fn of(current: Option<&Current>, awaits_body: bool) -> Flow {
+        match current {
+            None => Flow::Idle { awaits_body },
+            Some(Current::Rule(_)) => Flow::Rule,
+            Some(Current::Page { page, .. }) => Flow::Page {
+                click: page.click.is_some(),
+            },
+        }
+    }
+}
+
+/// A top-level line by its keyword, with the text after the keyword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Top<'a> {
+    From(&'a str),
+    Effect(&'a str),
+    Settle(&'a str),
+    Page(&'a str),
+    Header(&'a str),
+}
+
+impl<'a> Top<'a> {
+    /// Checked in this order; anything else is a block header.
+    fn of(trimmed: &'a str) -> Top<'a> {
+        if let Some(rest) = trimmed.strip_prefix("from ") {
+            Top::From(rest)
+        } else if let Some(rest) = trimmed.strip_prefix("effect ") {
+            Top::Effect(rest)
+        } else if let Some(rest) = trimmed.strip_prefix("use settle for ") {
+            Top::Settle(rest)
+        } else if let Some(rest) = trimmed.strip_prefix("page ") {
+            Top::Page(rest)
+        } else {
+            Top::Header(trimmed)
+        }
+    }
+}
+
+/// A non-blank line, as the loop's flags see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line<'a> {
+    Top(Top<'a>),
+    /// Indented. `deeper`: indented past the open `when` line (false when none is open).
+    Body {
+        deeper: bool,
+    },
+}
+
+/// What the loop does with a line. Only `route` produces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step<'a> {
+    /// Close the open block, then handle the line by its kind.
+    Top(Top<'a>),
+    /// A line in a rule block.
+    Rule,
+    /// A line in a page. `flush`: close the open `when` block first.
+    /// `in_click`: the line belongs to that block.
+    Page { flush: bool, in_click: bool },
+    /// An indented line with no block open. `after_effect` picks the error.
+    Orphan { after_effect: bool },
+}
+
+/// The state-transition decision for one line: every branch of the loop is
+/// chosen here, from the flags and the line's kind alone.
+fn route(flow: Flow, line: Line<'_>) -> Step<'_> {
+    match (flow, line) {
+        (_, Line::Top(top)) => Step::Top(top),
+        (Flow::Idle { awaits_body }, Line::Body { .. }) => Step::Orphan {
+            after_effect: awaits_body,
+        },
+        (Flow::Rule, Line::Body { .. }) => Step::Rule,
+        (Flow::Page { click }, Line::Body { deeper }) => {
+            let in_click = click && deeper;
+            Step::Page {
+                flush: click && !in_click,
+                in_click,
+            }
+        }
+    }
+}
+
 /// Translates simple syntax into contract and page syntax, line for line.
 pub fn translate(source: &str) -> Result<String, String> {
     translate_with_decimals(source).map(|(text, _)| text)
@@ -211,8 +305,8 @@ pub fn translate_with_decimals(source: &str) -> Result<(String, Decimals), Strin
     let lines: Vec<&str> = source.lines().collect();
     let mut out: Vec<String> = vec![String::new(); lines.len()];
     let mut current: Option<Current> = None;
-    // The `effect` line that has no body (indented lines under it are an error).
-    let mut effect_line: Option<usize> = None;
+    // The last top-level line was `effect`, which has no body yet.
+    let mut awaits_body = false;
 
     for (index, raw) in lines.iter().enumerate() {
         let line_no = index + 1;
@@ -221,79 +315,105 @@ pub fn translate_with_decimals(source: &str) -> Result<(String, Decimals), Strin
         if trimmed.is_empty() {
             continue;
         }
-        let indented = text.starts_with(' ') || text.starts_with('\t');
-        if !indented {
-            if let Some(block) = current.take() {
-                block.finish(&mut out, &mut decimals)?;
-            }
-            effect_line = None;
-            if let Some(rest) = trimmed.strip_prefix("from ") {
-                out[index] = import(rest, line_no)?;
-            } else if let Some(rest) = trimmed.strip_prefix("effect ") {
-                out[index] = effect(rest, line_no)?;
-                effect_line = Some(line_no);
-            } else if let Some(size) = trimmed.strip_prefix("use settle for ") {
-                // shortcut: a file may not also have a page using settle (lemmas would repeat).
-                let size = size
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| (2..=SETTLE_MAX).contains(n))
-                    .ok_or(format!(
-                        "line {line_no}: write `use settle for N` with N from 2 to {SETTLE_MAX}"
-                    ))?;
-                out[index] = settle_rules(size);
-            } else if let Some(name) = trimmed.strip_prefix("page ") {
-                let name = name.trim();
-                check_name(name, line_no)?;
-                out[index] = format!("page {name} {{");
-                current = Some(Current::Page {
-                    last_index: index,
-                    page: PageInfo {
-                        name: name.to_string(),
-                        lists: Vec::new(),
-                        yes_no: Vec::new(),
-                        settles: Vec::new(),
-                        texts: Vec::new(),
-                        tables: Vec::new(),
-                        records: String::new(),
-                        values: Vec::new(),
-                        click: None,
-                    },
-                });
-            } else {
-                let header = header(trimmed, line_no)?;
-                out[index] = header.text;
-                if header.decimals > 0 {
-                    decimals.rules.push((header.rule.clone(), header.decimals));
-                }
-                if header.wide {
-                    decimals.wide.push(header.rule.clone());
-                }
-                current = Some(Current::Rule(Block {
-                    name: header.rule,
-                    labels: Vec::new(),
-                    name_line: line_no,
-                    rules: Vec::new(),
-                    names: Vec::new(),
-                    signed: header.signed,
-                    decimals: header.decimals,
-                    lists: header.lists,
-                    promises: Vec::new(),
-                    hints: Vec::new(),
-                }));
-            }
-            continue;
-        }
-        match current.as_mut() {
-            Some(Current::Rule(block)) => rule_line(block, &mut out, index, trimmed)?,
-            Some(Current::Page { last_index, page }) => {
-                let indent = text.len() - text.trim_start().len();
-                let in_click = page
+        let indent = text.len() - text.trim_start().len();
+        let line = if text.starts_with(' ') || text.starts_with('\t') {
+            let deeper = match current.as_ref() {
+                Some(Current::Page { page, .. }) => page
                     .click
                     .as_ref()
-                    .is_some_and(|click| indent > click.indent);
-                if !in_click && let Some(click) = page.click.take() {
+                    .is_some_and(|click| indent > click.indent),
+                _ => false,
+            };
+            Line::Body { deeper }
+        } else {
+            Line::Top(Top::of(trimmed))
+        };
+        match route(Flow::of(current.as_ref(), awaits_body), line) {
+            Step::Top(top) => {
+                if let Some(block) = current.take() {
+                    block.finish(&mut out, &mut decimals)?;
+                }
+                // The block this line opens, and whether it is an `effect` line.
+                let (next, effect_awaits_body) = match top {
+                    Top::From(rest) => {
+                        out[index] = import(rest, line_no)?;
+                        (None, false)
+                    }
+                    Top::Effect(rest) => {
+                        out[index] = effect(rest, line_no)?;
+                        (None, true)
+                    }
+                    Top::Settle(rest) => {
+                        // shortcut: a file may not also have a page using settle (lemmas would repeat).
+                        let size = rest
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (2..=SETTLE_MAX).contains(n))
+                            .ok_or(format!(
+                                "line {line_no}: write `use settle for N` with N from 2 to {SETTLE_MAX}"
+                            ))?;
+                        out[index] = settle_rules(size);
+                        (None, false)
+                    }
+                    Top::Page(name) => {
+                        let name = name.trim();
+                        check_name(name, line_no)?;
+                        out[index] = format!("page {name} {{");
+                        let page = Current::Page {
+                            last_index: index,
+                            page: PageInfo {
+                                name: name.to_string(),
+                                lists: Vec::new(),
+                                yes_no: Vec::new(),
+                                settles: Vec::new(),
+                                texts: Vec::new(),
+                                tables: Vec::new(),
+                                records: String::new(),
+                                values: Vec::new(),
+                                click: None,
+                            },
+                        };
+                        (Some(page), false)
+                    }
+                    Top::Header(whole) => {
+                        let header = header(whole, line_no)?;
+                        out[index] = header.text;
+                        if header.decimals > 0 {
+                            decimals.rules.push((header.rule.clone(), header.decimals));
+                        }
+                        if header.wide {
+                            decimals.wide.push(header.rule.clone());
+                        }
+                        let block = Current::Rule(Block {
+                            name: header.rule,
+                            labels: Vec::new(),
+                            name_line: line_no,
+                            rules: Vec::new(),
+                            names: Vec::new(),
+                            signed: header.signed,
+                            decimals: header.decimals,
+                            lists: header.lists,
+                            promises: Vec::new(),
+                            hints: Vec::new(),
+                        });
+                        (Some(block), false)
+                    }
+                };
+                current = next;
+                awaits_body = effect_awaits_body;
+            }
+            Step::Rule => {
+                let Some(Current::Rule(block)) = current.as_mut() else {
+                    unreachable!("route sends rule lines only to rule blocks");
+                };
+                rule_line(block, &mut out, index, trimmed)?;
+            }
+            Step::Page { flush, in_click } => {
+                let Some(Current::Page { last_index, page }) = current.as_mut() else {
+                    unreachable!("route sends page lines only to page blocks");
+                };
+                if flush && let Some(click) = page.click.take() {
                     click.finish(&mut out)?;
                 }
                 out[index] = page_line(
@@ -309,15 +429,14 @@ pub fn translate_with_decimals(source: &str) -> Result<(String, Decimals), Strin
                 )?;
                 *last_index = index;
             }
-            None if effect_line.is_some() => {
-                return Err(format!(
-                    "line {line_no}: an `effect` line has no body; put these lines under a rule or page"
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "line {line_no}: expected `name(a, b)` or `page Name` first"
-                ));
+            Step::Orphan { after_effect } => {
+                return Err(if after_effect {
+                    format!(
+                        "line {line_no}: an `effect` line has no body; put these lines under a rule or page"
+                    )
+                } else {
+                    format!("line {line_no}: expected `name(a, b)` or `page Name` first")
+                });
             }
         }
     }
@@ -3067,6 +3186,65 @@ mod tests {
         assert!(
             error.starts_with("line 2: type error: requires clause must be boolean"),
             "{error}"
+        );
+    }
+
+    /// The branches of the translation loop, written out by hand: the open
+    /// block and the line kind in, the step out.
+    #[test]
+    fn route_decides_each_line_kind() {
+        let flows = [
+            Flow::Idle { awaits_body: false },
+            Flow::Idle { awaits_body: true },
+            Flow::Rule,
+            Flow::Page { click: false },
+            Flow::Page { click: true },
+        ];
+        // A top-level line closes whatever is open, from any state.
+        for flow in flows {
+            for top in [
+                Top::From("m: f"),
+                Top::Effect("e(k: u32) -> u32"),
+                Top::Settle("2"),
+                Top::Page("P"),
+                Top::Header("f(a)"),
+            ] {
+                assert_eq!(route(flow, Line::Top(top)), Step::Top(top));
+            }
+        }
+        let body = Line::Body { deeper: false };
+        // An indented line with no block is an error; a pending `effect` picks which.
+        assert_eq!(
+            route(flows[0], body),
+            Step::Orphan {
+                after_effect: false
+            }
+        );
+        assert_eq!(route(flows[1], body), Step::Orphan { after_effect: true });
+        assert_eq!(route(Flow::Rule, body), Step::Rule);
+        // No `when` block open: nothing to close, nothing is in a click.
+        assert_eq!(
+            route(Flow::Page { click: false }, body),
+            Step::Page {
+                flush: false,
+                in_click: false
+            }
+        );
+        // A `when` block is open: a line not indented past it closes it.
+        assert_eq!(
+            route(Flow::Page { click: true }, body),
+            Step::Page {
+                flush: true,
+                in_click: false
+            }
+        );
+        // A line indented past the `when` line belongs to it.
+        assert_eq!(
+            route(Flow::Page { click: true }, Line::Body { deeper: true }),
+            Step::Page {
+                flush: false,
+                in_click: true
+            }
         );
     }
 }

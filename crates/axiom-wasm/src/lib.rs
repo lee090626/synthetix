@@ -1,8 +1,33 @@
 //! Minimal direct WebAssembly emitter for AMI expressions: `i32` words, or
 //! `i64` words for `wide` (`with big numbers`) rules.
 
+use std::cell::RefCell;
+
 use axiom_ami::Expr;
 use wasmi::{Engine, Linker, Module, Store, Val};
+
+thread_local! {
+    /// The last module compiled on this thread, by its bytes. Callers run one
+    /// module on many inputs, and parsing and compiling it costs far more than
+    /// a call. Each call still gets a fresh store and instance.
+    static LAST_MODULE: RefCell<Option<(Vec<u8>, Engine, Module)>> = const { RefCell::new(None) };
+}
+
+/// The engine and compiled module for `wasm`, reused while the bytes repeat.
+fn compiled(wasm: &[u8]) -> Result<(Engine, Module), String> {
+    LAST_MODULE.with(|cell| {
+        if let Some((bytes, engine, module)) = &*cell.borrow()
+            && bytes.as_slice() == wasm
+        {
+            return Ok((engine.clone(), module.clone()));
+        }
+        let engine = Engine::default();
+        let module =
+            Module::new(&engine, wasm).map_err(|error| format!("invalid WASM: {error}"))?;
+        *cell.borrow_mut() = Some((wasm.to_vec(), engine.clone(), module.clone()));
+        Ok((engine, module))
+    })
+}
 
 /// Returns the number of expression instructions emitted for an AMI tree.
 pub fn instruction_cost(expr: &Expr) -> usize {
@@ -131,8 +156,7 @@ pub fn run(wasm: &[u8], input: u32) -> Result<u32, String> {
 
 /// Executes a generated module with `u32` arguments and one `u32` result.
 pub fn run_with_args(wasm: &[u8], inputs: &[u32]) -> Result<u32, String> {
-    let engine = Engine::default();
-    let module = Module::new(&engine, wasm).map_err(|error| format!("invalid WASM: {error}"))?;
+    let (engine, module) = compiled(wasm)?;
     let mut store = Store::new(&engine, ());
     let linker = Linker::new(&engine);
     let instance = linker
@@ -158,8 +182,7 @@ pub fn run_with_args(wasm: &[u8], inputs: &[u32]) -> Result<u32, String> {
 
 /// Executes a module from [`emit_wide`] with `u64` arguments and result.
 pub fn run_wide(wasm: &[u8], inputs: &[u64]) -> Result<u64, String> {
-    let engine = Engine::default();
-    let module = Module::new(&engine, wasm).map_err(|error| format!("invalid WASM: {error}"))?;
+    let (engine, module) = compiled(wasm)?;
     let mut store = Store::new(&engine, ());
     let instance = Linker::new(&engine)
         .instantiate_and_start(&mut store, &module)
