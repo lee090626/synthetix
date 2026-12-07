@@ -2,30 +2,23 @@
 //! groundwork): the caller sums the list once and calls the callee's core,
 //! so the callee's loop is not repeated per call and its promises are reused.
 
-use std::{fs, path::Path, process::Command};
+use std::path::Path;
+
+mod support;
+use support::{axiom, temp_project};
 
 fn project(name: &str, rules: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("axiom-list-calls-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("synthetix.toml"),
-        "[project]\nentry = \"rules.ax\"\n",
+    temp_project(
+        &format!("list-calls-{name}"),
+        &[
+            ("synthetix.toml", "[project]\nentry = \"rules.ax\"\n"),
+            ("rules.ax", rules),
+        ],
     )
-    .unwrap();
-    fs::write(dir.join("rules.ax"), rules).unwrap();
-    dir
 }
 
 fn check(dir: &Path) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .arg("check")
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
+    axiom(dir, &["check"])
 }
 
 const TOTAL: &str = "total(prices[n])\n  need n <= 10\n  need prices <= 1000\n  always -> sum(prices)\n  promise answer >= 0\n  promise answer <= 10000\n\n";

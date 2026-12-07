@@ -4,26 +4,15 @@
 
 use std::{fs, path::Path, process::Command};
 
+mod support;
+use support::{axiom, temp_project};
+
 fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("axiom-modules-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    for (path, text) in files {
-        let file = dir.join(path);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, text).unwrap();
-    }
-    dir
+    temp_project(&format!("modules-{name}"), files)
 }
 
 fn check(dir: &Path) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .arg("check")
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
+    axiom(dir, &["check"])
 }
 
 const CONFIG: &str = "[project]\nentry = \"rules.ax\"\n";

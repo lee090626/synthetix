@@ -12,6 +12,9 @@ use std::{
 use axiom_parser::{Type, parse_module};
 use axiom_verify::implementation_to_ami;
 
+mod support;
+use support::next;
+
 /// Reads `name a b c` lines, calls `contracts.name(a, b, c)`, prints the answer
 /// or `ERR` when a `need` line rejects the input.
 const HARNESS: &str = r#"
@@ -71,13 +74,6 @@ fn python(dir: &Path, script: &str, input: &str) -> Vec<String> {
         .lines()
         .map(String::from)
         .collect()
-}
-
-fn next(seed: &mut u64) -> u64 {
-    *seed = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    *seed >> 11
 }
 
 fn temp(name: &str) -> PathBuf {

@@ -4,6 +4,9 @@
 
 use std::{fs, path::PathBuf, process::Command};
 
+mod support;
+use support::temp_project;
+
 const EFFECT_PAGE: &str = r#"effect lookup_price(id: u32) -> u32
 double(n)
   need n < 1000
@@ -31,19 +34,17 @@ page Counter
 "#;
 
 fn project(name: &str, main: &str, adapter: Option<&str>) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("axiom-page-run-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    fs::write(
-        root.join("synthetix.toml"),
-        "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("main.ax"), main).unwrap();
+    let mut files = vec![
+        (
+            "synthetix.toml",
+            "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n",
+        ),
+        ("main.ax", main),
+    ];
     if let Some(adapter) = adapter {
-        fs::write(root.join("adapter.js"), adapter).unwrap();
+        files.push(("adapter.js", adapter));
     }
-    root
+    temp_project(&format!("page-run-{name}"), &files)
 }
 
 fn run(dir: &PathBuf, args: &[&str]) -> (bool, String, String) {

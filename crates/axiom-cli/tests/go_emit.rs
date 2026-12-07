@@ -13,6 +13,9 @@ use std::{
 use axiom_parser::{Contract, Type, parse_module};
 use axiom_verify::implementation_to_ami;
 
+mod support;
+use support::next;
+
 fn go() -> String {
     std::env::var("GO").unwrap_or_else(|_| "go".into())
 }
@@ -87,13 +90,6 @@ fn run(app: &Path, input: &str) -> Vec<String> {
         .lines()
         .map(String::from)
         .collect()
-}
-
-fn next(seed: &mut u64) -> u64 {
-    *seed = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    *seed >> 11
 }
 
 const SETTLE_MAIN: &str = r#"package main
