@@ -1,10 +1,16 @@
 # Changelog
 
-## Unreleased
+## 6.1.1 - 2026-12-07
+
+A patch release that fixes how a call to a rule from another file is inlined in the old internal syntax, and removes repeated internal code. Rules in the current syntax build and verify the same way as in 6.1.0.
 
 ### Fixed
 
 - Calling a rule from another file in the old internal syntax (`AXIOM_LEGACY_SYNTAX=1`) now inlines the call correctly. Before, a `let` in the called rule that reused a parameter name, or a `let`/`for` name that matched a name in the caller's argument, changed the meaning of the inlined body, so valid callers failed with COUNTEREXAMPLE. A call whose called rule reads `.length` of an array parameter reported `unknown identifier` instead of the real limitation, that arrays cannot be passed between rules yet. Rules in the current syntax were not affected.
+
+### Changed
+
+- Internal: the code that walks rule expressions is shared instead of repeated in each pass, and repeated code in the web build and in the CLI tests moved into shared helpers (about 960 fewer lines). Builds of every example produce byte-identical output to 6.1.0.
 
 ## 6.1.0 - 2026-12-07
 
