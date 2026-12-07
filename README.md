@@ -114,6 +114,9 @@ cargo build -p axiom-cli
 # Prove and run one rule
 ./target/debug/axiom run examples/rules/fit_price.ax -- 10 20 80   # result: 20
 
+# Add proven rules to an app you already have (detects JS/TS, Rust, Python or Go)
+cd path/to/your-app && axiom init     # then: cd rules && axiom build
+
 # Start a web project
 ./target/debug/axiom new my-app
 cd my-app

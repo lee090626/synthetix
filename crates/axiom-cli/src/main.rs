@@ -22,6 +22,7 @@ type SynthesisOutput = (
 
 mod go;
 mod headless;
+mod init;
 mod js;
 mod lean;
 mod py;
@@ -30,6 +31,7 @@ mod web;
 
 const USAGE: &str = "\
 usage:
+  axiom init [<folder>] [--emit js|rust|python|go]
   axiom new <directory>
   axiom dev [--port N] [--no-open] [--once]
   axiom check <contract.ax>
@@ -64,6 +66,7 @@ fn main() -> ExitCode {
 
 fn run(args: Vec<String>) -> Result<(), String> {
     match args.first().map(String::as_str) {
+        Some("init") => init::init_command(&args[1..]),
         Some("new") => new_command(&args[1..]),
         Some("dev") => dev_command(&args[1..]),
         Some("check") => check_command(&args[1..]),
@@ -266,6 +269,18 @@ fn build_command(args: &[String]) -> Result<(), String> {
         let root = config
             .parent()
             .ok_or_else(|| "cannot determine project root".to_string())?;
+        // Without `--emit`, the project's own `emit = "..."` setting picks the language.
+        if emit.is_none()
+            && let Some(name) = axiom_project::read_config(&config)?.emit
+        {
+            emit = Some(web::emit_named(&name).map_err(|_| {
+                format!(
+                    "{}: unknown emit setting {:?} (supported: js, rust, python, go)",
+                    config.display(),
+                    name
+                )
+            })?);
+        }
         return web::build_with_options(&config, &root.join("dist"), emit, lean).map(|_| ());
     }
     let options = parse_build_args(args)?;

@@ -2185,6 +2185,7 @@ mod tests {
                 root: PathBuf::from("/tmp/synthetix"),
                 entry: PathBuf::from("/tmp/synthetix/main.ax"),
                 target: "web".to_string(),
+                emit: None,
                 storage_schema_version: 1,
             },
             contracts: vec![LinkedContract {
@@ -3148,6 +3149,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
                 root: PathBuf::from("/tmp/synthetix"),
                 entry: PathBuf::from("/tmp/synthetix/main.ax"),
                 target: "web".to_string(),
+                emit: None,
                 storage_schema_version: 1,
             },
             contracts,

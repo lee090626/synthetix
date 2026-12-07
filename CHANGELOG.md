@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `axiom init` sets up proven rules inside an app you already have. Run it in the app's root folder: it reads the app's language from `package.json`, `Cargo.toml`, `pyproject.toml`, `setup.py`, `requirements.txt` or `go.mod`, creates a `rules/` folder with two starter rules, and prints the import line for that language (with the app's Go module path). If it finds more than one language or none, it asks you to choose with `--emit`, and it never writes into a folder that is not empty.
+- `emit = "js"` (or `rust`, `python`, `go`) in `[project]` of `synthetix.toml` sets the language `axiom build` writes library files for. `--emit` on the command line still wins. Projects without the setting build as before.
+
 ## 6.0.5 - 2026-12-06
 
 A patch release that removes internal code nothing used. The language's syntax and verification results, the CLI, and the npm package behave the same as in 6.0.4.
