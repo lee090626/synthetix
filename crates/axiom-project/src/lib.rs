@@ -1213,61 +1213,15 @@ fn collect_contract_dependencies(
     span: Option<Span>,
     dependencies: &mut Vec<ContractDependency>,
 ) {
-    match expr {
-        SpecExpr::Call(name, args) => {
-            // The target is resolved against the caller's scope during graph traversal.
-            dependencies.push(ContractDependency {
-                call_name: name.clone(),
-                span,
-            });
-            for arg in args {
-                collect_contract_dependencies(arg, span, dependencies);
-            }
-        }
-        SpecExpr::Binary(_, lhs, rhs) => {
-            collect_contract_dependencies(lhs, span, dependencies);
-            collect_contract_dependencies(rhs, span, dependencies);
-        }
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            collect_contract_dependencies(condition, span, dependencies);
-            collect_contract_dependencies(then_branch, span, dependencies);
-            collect_contract_dependencies(else_branch, span, dependencies);
-        }
-        SpecExpr::Let(_, value, body) => {
-            collect_contract_dependencies(value, span, dependencies);
-            collect_contract_dependencies(body, span, dependencies);
-        }
-        SpecExpr::List(values) => {
-            for value in values {
-                collect_contract_dependencies(value, span, dependencies);
-            }
-        }
-        SpecExpr::Record { fields, .. } => {
-            for (_, value) in fields {
-                collect_contract_dependencies(value, span, dependencies);
-            }
-        }
-        SpecExpr::Field(value, _) => collect_contract_dependencies(value, span, dependencies),
-        SpecExpr::Index(array, index) => {
-            collect_contract_dependencies(array, span, dependencies);
-            collect_contract_dependencies(index, span, dependencies);
-        }
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            collect_contract_dependencies(array, span, dependencies);
-            collect_contract_dependencies(index, span, dependencies);
-            collect_contract_dependencies(value, span, dependencies);
-        }
-        SpecExpr::For {
-            initial,
-            invariant,
-            body,
-            ..
-        } => {
-            collect_contract_dependencies(initial, span, dependencies);
-            collect_contract_dependencies(invariant, span, dependencies);
-            collect_contract_dependencies(body, span, dependencies);
-        }
-        SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => {}
+    if let SpecExpr::Call(name, _) = expr {
+        // The target is resolved against the caller's scope during graph traversal.
+        dependencies.push(ContractDependency {
+            call_name: name.clone(),
+            span,
+        });
+    }
+    for child in expr.children() {
+        collect_contract_dependencies(child, span, dependencies);
     }
 }
 
@@ -1323,156 +1277,6 @@ fn expand_expr(
     stack: &mut Vec<ContractKey>,
 ) -> Result<SpecExpr, String> {
     match expr {
-        SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => {
-            Ok(expr.clone())
-        }
-        SpecExpr::List(values) => Ok(SpecExpr::List(
-            values
-                .iter()
-                .map(|value| expand_expr(value, scope, definitions, scopes, cache, stack))
-                .collect::<Result<_, _>>()?,
-        )),
-        SpecExpr::Record { name, fields } => Ok(SpecExpr::Record {
-            name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(field, value)| {
-                    Ok((
-                        field.clone(),
-                        expand_expr(value, scope, definitions, scopes, cache, stack)?,
-                    ))
-                })
-                .collect::<Result<_, String>>()?,
-        }),
-        SpecExpr::Field(value, field) => Ok(SpecExpr::Field(
-            Box::new(expand_expr(
-                value,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            field.clone(),
-        )),
-        SpecExpr::Index(array, index) => Ok(SpecExpr::Index(
-            Box::new(expand_expr(
-                array,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            Box::new(expand_expr(
-                index,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-        )),
-        SpecExpr::ArrayUpdate(array, index, value) => Ok(SpecExpr::ArrayUpdate(
-            Box::new(expand_expr(
-                array,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            Box::new(expand_expr(
-                index,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            Box::new(expand_expr(
-                value,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-        )),
-        SpecExpr::For {
-            index,
-            start,
-            end,
-            accumulator,
-            initial,
-            invariant,
-            body,
-        } => Ok(SpecExpr::For {
-            index: index.clone(),
-            start: *start,
-            end: *end,
-            accumulator: accumulator.clone(),
-            initial: Box::new(expand_expr(
-                initial,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            invariant: Box::new(expand_expr(
-                invariant,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            body: Box::new(expand_expr(body, scope, definitions, scopes, cache, stack)?),
-        }),
-        SpecExpr::Let(name, value, body) => Ok(SpecExpr::Let(
-            name.clone(),
-            Box::new(expand_expr(
-                value,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            Box::new(expand_expr(body, scope, definitions, scopes, cache, stack)?),
-        )),
-        SpecExpr::If(condition, then_branch, else_branch) => Ok(SpecExpr::If(
-            Box::new(expand_expr(
-                condition,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            Box::new(expand_expr(
-                then_branch,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-            Box::new(expand_expr(
-                else_branch,
-                scope,
-                definitions,
-                scopes,
-                cache,
-                stack,
-            )?),
-        )),
-        SpecExpr::Binary(op, lhs, rhs) => Ok(SpecExpr::Binary(
-            op.clone(),
-            Box::new(expand_expr(lhs, scope, definitions, scopes, cache, stack)?),
-            Box::new(expand_expr(rhs, scope, definitions, scopes, cache, stack)?),
-        )),
         SpecExpr::Call(name, args) => {
             let Some(target) = scope.get(name) else {
                 return Err(format!("unknown imported contract: {name}"));
@@ -1506,6 +1310,8 @@ fn expand_expr(
                 .collect::<HashMap<_, _>>();
             Ok(substitute(body, &substitutions))
         }
+        _ => expr
+            .try_map_children(|child| expand_expr(child, scope, definitions, scopes, cache, stack)),
     }
 }
 
@@ -1550,35 +1356,6 @@ fn substitute(expr: &SpecExpr, values: &HashMap<String, SpecExpr>) -> SpecExpr {
             .get(name)
             .cloned()
             .unwrap_or_else(|| SpecExpr::Ident(name.clone())),
-        SpecExpr::Number(_) | SpecExpr::Bool(_) => expr.clone(),
-        SpecExpr::Binary(op, lhs, rhs) => SpecExpr::Binary(
-            op.clone(),
-            Box::new(substitute(lhs, values)),
-            Box::new(substitute(rhs, values)),
-        ),
-        SpecExpr::Let(name, value, body) => SpecExpr::Let(
-            name.clone(),
-            Box::new(substitute(value, values)),
-            Box::new(substitute(body, values)),
-        ),
-        SpecExpr::If(condition, then_branch, else_branch) => SpecExpr::If(
-            Box::new(substitute(condition, values)),
-            Box::new(substitute(then_branch, values)),
-            Box::new(substitute(else_branch, values)),
-        ),
-        SpecExpr::Call(name, args) => SpecExpr::Call(
-            name.clone(),
-            args.iter().map(|arg| substitute(arg, values)).collect(),
-        ),
-        SpecExpr::Index(array, index) => SpecExpr::Index(
-            Box::new(substitute(array, values)),
-            Box::new(substitute(index, values)),
-        ),
-        SpecExpr::ArrayUpdate(array, index, value) => SpecExpr::ArrayUpdate(
-            Box::new(substitute(array, values)),
-            Box::new(substitute(index, values)),
-            Box::new(substitute(value, values)),
-        ),
         SpecExpr::For {
             index,
             start,
@@ -1601,17 +1378,8 @@ fn substitute(expr: &SpecExpr, values: &HashMap<String, SpecExpr>) -> SpecExpr {
                 body: Box::new(substitute(body, &nested)),
             }
         }
-        SpecExpr::List(items) => {
-            SpecExpr::List(items.iter().map(|item| substitute(item, values)).collect())
-        }
-        SpecExpr::Record { name, fields } => SpecExpr::Record {
-            name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(field, value)| (field.clone(), substitute(value, values)))
-                .collect(),
-        },
         SpecExpr::Text(_) | SpecExpr::Field(_, _) => expr.clone(),
+        _ => expr.map_children(|child| substitute(child, values)),
     }
 }
 

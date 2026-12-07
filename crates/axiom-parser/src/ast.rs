@@ -89,6 +89,129 @@ pub enum SpecExpr {
     Call(String, Vec<SpecExpr>),
 }
 
+impl SpecExpr {
+    /// Rebuilds this expression with `f` applied to each direct child, in source
+    /// order (left to right; `For` visits initial, invariant, then body). Leaves
+    /// are cloned. Stops at the first error.
+    pub fn try_map_children<E>(
+        &self,
+        mut f: impl FnMut(&SpecExpr) -> Result<SpecExpr, E>,
+    ) -> Result<SpecExpr, E> {
+        let mut boxed = |expr: &SpecExpr| f(expr).map(Box::new);
+        Ok(match self {
+            SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => {
+                self.clone()
+            }
+            SpecExpr::List(values) => SpecExpr::List(
+                values
+                    .iter()
+                    .map(|value| boxed(value).map(|value| *value))
+                    .collect::<Result<_, E>>()?,
+            ),
+            SpecExpr::Record { name, fields } => SpecExpr::Record {
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(field, value)| Ok((field.clone(), *boxed(value)?)))
+                    .collect::<Result<_, E>>()?,
+            },
+            SpecExpr::Field(value, field) => SpecExpr::Field(boxed(value)?, field.clone()),
+            SpecExpr::Index(array, index) => SpecExpr::Index(boxed(array)?, boxed(index)?),
+            SpecExpr::ArrayUpdate(array, index, value) => {
+                SpecExpr::ArrayUpdate(boxed(array)?, boxed(index)?, boxed(value)?)
+            }
+            SpecExpr::For {
+                index,
+                start,
+                end,
+                accumulator,
+                initial,
+                invariant,
+                body,
+            } => SpecExpr::For {
+                index: index.clone(),
+                start: *start,
+                end: *end,
+                accumulator: accumulator.clone(),
+                initial: boxed(initial)?,
+                invariant: boxed(invariant)?,
+                body: boxed(body)?,
+            },
+            SpecExpr::Binary(op, lhs, rhs) => {
+                SpecExpr::Binary(op.clone(), boxed(lhs)?, boxed(rhs)?)
+            }
+            SpecExpr::Let(name, value, body) => {
+                SpecExpr::Let(name.clone(), boxed(value)?, boxed(body)?)
+            }
+            SpecExpr::If(condition, then_branch, else_branch) => {
+                SpecExpr::If(boxed(condition)?, boxed(then_branch)?, boxed(else_branch)?)
+            }
+            SpecExpr::Call(name, args) => SpecExpr::Call(
+                name.clone(),
+                args.iter()
+                    .map(|arg| boxed(arg).map(|arg| *arg))
+                    .collect::<Result<_, E>>()?,
+            ),
+        })
+    }
+
+    /// The direct children of this expression, in the same order as
+    /// [`SpecExpr::try_map_children`]. Does not allocate.
+    pub fn children(&self) -> Children<'_> {
+        match self {
+            SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => {
+                Children::Fixed([None, None, None], 0)
+            }
+            SpecExpr::List(values) | SpecExpr::Call(_, values) => Children::Slice(values.iter()),
+            SpecExpr::Record { fields, .. } => Children::Fields(fields.iter()),
+            SpecExpr::Field(value, _) => Children::Fixed([Some(value), None, None], 0),
+            SpecExpr::Index(a, b) | SpecExpr::Binary(_, a, b) | SpecExpr::Let(_, a, b) => {
+                Children::Fixed([Some(a), Some(b), None], 0)
+            }
+            SpecExpr::ArrayUpdate(a, b, c) | SpecExpr::If(a, b, c) => {
+                Children::Fixed([Some(a), Some(b), Some(c)], 0)
+            }
+            SpecExpr::For {
+                initial,
+                invariant,
+                body,
+                ..
+            } => Children::Fixed([Some(initial), Some(invariant), Some(body)], 0),
+        }
+    }
+
+    /// [`SpecExpr::try_map_children`] for a function that cannot fail.
+    pub fn map_children(&self, mut f: impl FnMut(&SpecExpr) -> SpecExpr) -> SpecExpr {
+        match self.try_map_children(|expr| Ok::<_, std::convert::Infallible>(f(expr))) {
+            Ok(expr) => expr,
+            Err(never) => match never {},
+        }
+    }
+}
+
+/// Iterator over a [`SpecExpr`]'s direct children; see [`SpecExpr::children`].
+pub enum Children<'a> {
+    Slice(std::slice::Iter<'a, SpecExpr>),
+    Fields(std::slice::Iter<'a, (String, SpecExpr)>),
+    Fixed([Option<&'a SpecExpr>; 3], usize),
+}
+
+impl<'a> Iterator for Children<'a> {
+    type Item = &'a SpecExpr;
+
+    fn next(&mut self) -> Option<&'a SpecExpr> {
+        match self {
+            Children::Slice(values) => values.next(),
+            Children::Fields(fields) => fields.next().map(|(_, value)| value),
+            Children::Fixed(items, next) => {
+                let item = items.get(*next).copied().flatten();
+                *next += 1;
+                item
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contract {
     pub kind: DeclarationKind,
@@ -329,4 +452,112 @@ pub struct Module {
     pub components: Vec<Component>,
     pub contracts: Vec<Contract>,
     pub pages: Vec<Page>,
+}
+
+#[cfg(test)]
+mod child_traversal_tests {
+    use super::*;
+
+    fn ident(name: &str) -> SpecExpr {
+        SpecExpr::Ident(name.to_string())
+    }
+
+    fn names(exprs: impl Iterator<Item = SpecExpr>) -> Vec<String> {
+        exprs
+            .map(|expr| match expr {
+                SpecExpr::Ident(name) => name,
+                other => panic!("unexpected child {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn children_and_map_children_visit_in_source_order() {
+        let cases = vec![
+            (SpecExpr::Number(1), vec![]),
+            (SpecExpr::List(vec![ident("a"), ident("b")]), vec!["a", "b"]),
+            (
+                SpecExpr::Record {
+                    name: "R".into(),
+                    fields: vec![("x".into(), ident("a")), ("y".into(), ident("b"))],
+                },
+                vec!["a", "b"],
+            ),
+            (SpecExpr::Field(Box::new(ident("a")), "f".into()), vec!["a"]),
+            (
+                SpecExpr::Index(Box::new(ident("a")), Box::new(ident("b"))),
+                vec!["a", "b"],
+            ),
+            (
+                SpecExpr::ArrayUpdate(
+                    Box::new(ident("a")),
+                    Box::new(ident("b")),
+                    Box::new(ident("c")),
+                ),
+                vec!["a", "b", "c"],
+            ),
+            (
+                SpecExpr::For {
+                    index: "i".into(),
+                    start: 0,
+                    end: 3,
+                    accumulator: "acc".into(),
+                    initial: Box::new(ident("a")),
+                    invariant: Box::new(ident("b")),
+                    body: Box::new(ident("c")),
+                },
+                vec!["a", "b", "c"],
+            ),
+            (
+                SpecExpr::Binary(
+                    BinaryOp::AddWrap,
+                    Box::new(ident("a")),
+                    Box::new(ident("b")),
+                ),
+                vec!["a", "b"],
+            ),
+            (
+                SpecExpr::Let("x".into(), Box::new(ident("a")), Box::new(ident("b"))),
+                vec!["a", "b"],
+            ),
+            (
+                SpecExpr::If(
+                    Box::new(ident("a")),
+                    Box::new(ident("b")),
+                    Box::new(ident("c")),
+                ),
+                vec!["a", "b", "c"],
+            ),
+            (
+                SpecExpr::Call("f".into(), vec![ident("a"), ident("b")]),
+                vec!["a", "b"],
+            ),
+        ];
+        for (expr, expected) in cases {
+            assert_eq!(names(expr.children().cloned()), expected, "{expr:?}");
+            let mut visited = Vec::new();
+            let rebuilt = expr.map_children(|child| {
+                visited.push(child.clone());
+                child.clone()
+            });
+            assert_eq!(rebuilt, expr);
+            assert_eq!(names(visited.into_iter()), expected, "{expr:?}");
+        }
+    }
+
+    #[test]
+    fn try_map_children_stops_at_the_first_error() {
+        let expr = SpecExpr::Call("f".into(), vec![ident("a"), ident("b"), ident("c")]);
+        let mut seen = Vec::new();
+        let result = expr.try_map_children(|child| {
+            seen.push(child.clone());
+            if *child == ident("b") {
+                Err("stop")
+            } else {
+                Ok(child.clone())
+            }
+        });
+        assert_eq!(result, Err("stop"));
+        assert_eq!(names(seen.into_iter()), vec!["a", "b"]);
+    }
 }
