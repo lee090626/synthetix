@@ -1791,6 +1791,37 @@ mod tests {
     use axiom_parser::{Page, State, Type};
     use axiom_project::{LinkedContract, ProjectConfig};
 
+    /// The start of a Node page test: `fs`, `vm`, and the page's WASM `bytes`.
+    macro_rules! node_head {
+        () => {
+            r#"
+const fs = require('node:fs');
+const vm = require('node:vm');
+const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
+"#
+        };
+    }
+
+    /// Browser globals for a page test, after its `Element`, `root` and
+    /// `error`: no storage, no polling, and `./app.wasm` served from `bytes`.
+    /// A test that needs storage sets `localStorage` again after these.
+    macro_rules! page_globals {
+        () => {
+            r#"global.window = {};
+global.location = { reload() {} };
+global.localStorage = { getItem() { return null; }, setItem() {} };
+global.document = {
+  querySelector(selector) { return selector === '#app' ? root : error; },
+  createElement(tagName) { return new Element(tagName); },
+};
+global.setInterval = () => 0;
+global.fetch = async (url) => url === './app.wasm'
+  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
+  : { ok: false, text: async () => '' };
+"#
+        };
+    }
+
     #[test]
     fn a_source_outside_the_root_is_labelled_from_the_root() {
         assert_eq!(
@@ -2841,10 +2872,9 @@ mod tests {
             "window.synthetixConfig = Object.freeze({ environment: 'staging', apiBaseUrl: 'https://api.example.invalid' });\n",
         )
         .unwrap();
-        let script = r#"
-const fs = require('node:fs');
-const vm = require('node:vm');
-const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
+        let script = concat!(
+            node_head!(),
+            r#"
 class Element {
   constructor() { this.children = []; this.dataset = {}; this.hidden = true; this.textContent = ''; }
   append(...items) { this.children.push(...items); }
@@ -2852,17 +2882,9 @@ class Element {
 }
 const root = new Element();
 const error = new Element();
-global.window = {};
-global.location = { reload() {} };
-global.localStorage = { getItem() { return null; }, setItem() {} };
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement() { return new Element(); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
+"#,
+            page_globals!(),
+            r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_CONFIG, 'utf8'));
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
@@ -2881,7 +2903,8 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   process.stdout.write([window.synthetix.config.environment, window.synthetix.config.apiBaseUrl, baseUrl,
     String(answered.length === 0)].join('|'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
-"#;
+"#
+        );
         assert_eq!(
             run_node(
                 script,
@@ -3333,10 +3356,9 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
-        let script = r#"
-const fs = require('node:fs');
-const vm = require('node:vm');
-const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
+        let script = concat!(
+            node_head!(),
+            r#"
 class Element {
   constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.checked = false; this.hidden = true; this.textContent = ''; }
   append(...items) { this.children.push(...items); }
@@ -3347,17 +3369,9 @@ class Element {
 }
 const root = new Element('main');
 const error = new Element('div');
-global.window = {};
-global.location = { reload() {} };
-global.localStorage = { getItem() { return null; }, setItem() {} };
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
+"#,
+            page_globals!(),
+            r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
   for (let attempt = 0; attempt < 100 && !window.synthetix; attempt++)
@@ -3400,7 +3414,8 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   const failedEffect = [failure?.category, failure?.source, window.synthetix.state.result, String(error.textContent.includes('COUNTEREXAMPLE'))].join('|');
   process.stdout.write([flow, invalid, precondition, effect, booleanFlow, failedEffect].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
-"#;
+"#
+        );
         let stdout = run_node(
             script,
             &[
@@ -3437,10 +3452,9 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
-        let script = r#"
-const fs = require('node:fs');
-const vm = require('node:vm');
-const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
+        let script = concat!(
+            node_head!(),
+            r#"
 const storage = new Map();
 class Element {
   constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.checked = false; this.textContent = ''; }
@@ -3452,20 +3466,13 @@ class Element {
 }
 const root = new Element('main');
 const error = new Element('div');
-global.window = {};
-global.location = { reload() {} };
+"#,
+            page_globals!(),
+            r#"
 global.localStorage = {
   getItem(key) { return storage.get(key) ?? null; },
   setItem(key, value) { storage.set(key, String(value)); },
 };
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
   for (let attempt = 0; attempt < 100 && !window.synthetix; attempt++)
@@ -3491,7 +3498,8 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
     saved[0]?.done, window.synthetix.lastError?.category ?? 'none'].join('|');
   process.stdout.write([initial, completed].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
-"#;
+"#
+        );
         let stdout = run_node(
             script,
             &[
@@ -3747,10 +3755,9 @@ async function launch(storage, migration = null) {
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
-        let script = r#"
-const fs = require('node:fs');
-const vm = require('node:vm');
-const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
+        let script = concat!(
+            node_head!(),
+            r#"
 class Element {
   constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = true; this.textContent = ''; }
   append(...items) { this.children.push(...items); }
@@ -3759,17 +3766,9 @@ class Element {
 }
 const root = new Element('main');
 const error = new Element('div');
-global.window = {};
-global.location = { reload() {} };
-global.localStorage = { getItem() { return null; }, setItem() {} };
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
+"#,
+            page_globals!(),
+            r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 const sleep = () => new Promise((resolve) => setTimeout(resolve, 0));
 const findButton = (node, label) => {
@@ -3842,7 +3841,8 @@ const findButton = (node, label) => {
 
   process.stdout.write([noAdapterResult, appliedResult, outOfRangeResult, adapterFailedResult, supersededResult, pendingResult].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
-"#;
+"#
+        );
         let stdout = run_node(
             script,
             &[
@@ -3895,10 +3895,9 @@ const findButton = (node, label) => {
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
-        let script = r#"
-const fs = require('node:fs');
-const vm = require('node:vm');
-const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
+        let script = concat!(
+            node_head!(),
+            r#"
 const wasmExports = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
 class Element {
   constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = true; this.textContent = ''; }
@@ -3908,17 +3907,9 @@ class Element {
 }
 const root = new Element('main');
 const error = new Element('div');
-global.window = {};
-global.location = { reload() {} };
-global.localStorage = { getItem() { return null; }, setItem() {} };
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
+"#,
+            page_globals!(),
+            r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
   for (let attempt = 0; attempt < 100 && !window.synthetix?.state; attempt++)
@@ -4040,7 +4031,8 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   process.stdout.write([missingAdapterResult, invalidInputResult, success, invalidResult, networkResult, unsupportedResult,
     staleResult, cancelResult, retryResult, partialResult].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
-"#;
+"#
+        );
         let stdout = run_node(
             script,
             &[
@@ -4120,10 +4112,9 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
         let output = root.join("dist");
         build(&config, &output).unwrap();
 
-        let script = r#"
-const fs = require('node:fs');
-const vm = require('node:vm');
-const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
+        let script = concat!(
+            node_head!(),
+            r#"
 class Element {
   constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.textContent = ''; }
   append(...items) { this.children.push(...items); }
@@ -4133,17 +4124,9 @@ class Element {
 }
 const root = new Element('main');
 const error = new Element('div');
-global.window = {};
-global.location = { reload() {} };
-global.localStorage = { getItem() { return null; }, setItem() {} };
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
+"#,
+            page_globals!(),
+            r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
   for (let attempt = 0; attempt < 100 && !window.synthetix; attempt++)
@@ -4179,7 +4162,8 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
   const failure = [window.synthetix.state.value, window.synthetix.state.doubled, transition.status, transition.updatesApplied, transition.failedUpdate, transition.error.category, transition.error.source, transition.error.contract, String(error.textContent.includes('COUNTEREXAMPLE'))].join('|');
   process.stdout.write([success, [firstSequence, reversedSequence].join('|'), failure].join('\n'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
-"#;
+"#
+        );
         let stdout = run_node(
             script,
             &[
