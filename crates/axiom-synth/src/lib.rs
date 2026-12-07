@@ -1441,43 +1441,7 @@ fn sample_matches(
 fn contains_result_identifier(expr: &SpecExpr) -> bool {
     match expr {
         SpecExpr::Ident(name) => name == "result",
-        SpecExpr::List(values) | SpecExpr::Call(_, values) => {
-            values.iter().any(contains_result_identifier)
-        }
-        SpecExpr::Record { fields, .. } => fields
-            .iter()
-            .any(|(_, value)| contains_result_identifier(value)),
-        SpecExpr::Field(value, _) => contains_result_identifier(value),
-        SpecExpr::Index(array, index) => {
-            contains_result_identifier(array) || contains_result_identifier(index)
-        }
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            contains_result_identifier(array)
-                || contains_result_identifier(index)
-                || contains_result_identifier(value)
-        }
-        SpecExpr::For {
-            initial,
-            invariant,
-            body,
-            ..
-        } => {
-            contains_result_identifier(initial)
-                || contains_result_identifier(invariant)
-                || contains_result_identifier(body)
-        }
-        SpecExpr::Binary(_, lhs, rhs) => {
-            contains_result_identifier(lhs) || contains_result_identifier(rhs)
-        }
-        SpecExpr::Let(_, value, body) => {
-            contains_result_identifier(value) || contains_result_identifier(body)
-        }
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            contains_result_identifier(condition)
-                || contains_result_identifier(then_branch)
-                || contains_result_identifier(else_branch)
-        }
-        SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => false,
+        _ => expr.children().any(contains_result_identifier),
     }
 }
 

@@ -790,29 +790,6 @@ fn prepare_calls(
                 .push((symbol.clone(), callee.return_type.clone(), call_result));
             Ok(SpecExpr::Ident(symbol))
         }
-        SpecExpr::Let(name, value, body) => Ok(SpecExpr::Let(
-            name.clone(),
-            Box::new(prepare_calls(
-                value,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-            Box::new(prepare_calls(
-                body,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-        )),
         SpecExpr::If(condition, then_branch, else_branch) => {
             let prepared_condition = prepare_calls(
                 condition,
@@ -852,140 +829,21 @@ fn prepare_calls(
                 )?),
             ))
         }
-        SpecExpr::Binary(op, lhs, rhs) => Ok(SpecExpr::Binary(
-            op.clone(),
-            Box::new(prepare_calls(
-                lhs,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-            Box::new(prepare_calls(
-                rhs,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-        )),
-        SpecExpr::List(values) => Ok(SpecExpr::List(
-            values
-                .iter()
-                .map(|value| {
-                    prepare_calls(
-                        value,
-                        contract,
-                        args,
-                        result,
-                        path,
-                        callees,
-                        calls,
-                        result_type,
-                    )
-                })
-                .collect::<Result<_, _>>()?,
-        )),
-        SpecExpr::Record { name, fields } => Ok(SpecExpr::Record {
-            name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(field, value)| {
-                    Ok((
-                        field.clone(),
-                        prepare_calls(
-                            value,
-                            contract,
-                            args,
-                            result,
-                            path,
-                            callees,
-                            calls,
-                            result_type,
-                        )?,
-                    ))
-                })
-                .collect::<Result<_, String>>()?,
-        }),
-        SpecExpr::Field(value, field) => Ok(SpecExpr::Field(
-            Box::new(prepare_calls(
-                value,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-            field.clone(),
-        )),
-        SpecExpr::Index(array, index) => Ok(SpecExpr::Index(
-            Box::new(prepare_calls(
-                array,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-            Box::new(prepare_calls(
-                index,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-        )),
-        SpecExpr::ArrayUpdate(array, index, value) => Ok(SpecExpr::ArrayUpdate(
-            Box::new(prepare_calls(
-                array,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-            Box::new(prepare_calls(
-                index,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-            Box::new(prepare_calls(
-                value,
-                contract,
-                args,
-                result,
-                path,
-                callees,
-                calls,
-                result_type,
-            )?),
-        )),
         SpecExpr::For { .. } => {
             Err("bounded loops are only allowed in fn implementation expressions".to_string())
         }
-        SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => {
-            Ok(expr.clone())
-        }
+        _ => expr.try_map_children(|child| {
+            prepare_calls(
+                child,
+                contract,
+                args,
+                result,
+                path,
+                callees,
+                calls,
+                result_type,
+            )
+        }),
     }
 }
 

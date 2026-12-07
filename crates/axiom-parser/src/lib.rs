@@ -319,54 +319,14 @@ fn is_supported_array(ty: &Type) -> bool {
 }
 
 fn count_self_calls(expr: &SpecExpr, function: &str) -> usize {
-    match expr {
-        SpecExpr::Call(name, args) => {
-            usize::from(name == function)
-                + args
-                    .iter()
-                    .map(|argument| count_self_calls(argument, function))
-                    .sum::<usize>()
-        }
-        SpecExpr::Binary(_, lhs, rhs) => {
-            count_self_calls(lhs, function) + count_self_calls(rhs, function)
-        }
-        SpecExpr::Let(_, value, body) => {
-            count_self_calls(value, function) + count_self_calls(body, function)
-        }
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            count_self_calls(condition, function)
-                + count_self_calls(then_branch, function)
-                + count_self_calls(else_branch, function)
-        }
-        SpecExpr::List(values) => values
-            .iter()
-            .map(|value| count_self_calls(value, function))
-            .sum(),
-        SpecExpr::Record { fields, .. } => fields
-            .iter()
-            .map(|(_, value)| count_self_calls(value, function))
-            .sum(),
-        SpecExpr::Field(value, _) => count_self_calls(value, function),
-        SpecExpr::Index(array, index) => {
-            count_self_calls(array, function) + count_self_calls(index, function)
-        }
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            count_self_calls(array, function)
-                + count_self_calls(index, function)
-                + count_self_calls(value, function)
-        }
-        SpecExpr::For {
-            initial,
-            invariant,
-            body,
-            ..
-        } => {
-            count_self_calls(initial, function)
-                + count_self_calls(invariant, function)
-                + count_self_calls(body, function)
-        }
-        SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => 0,
-    }
+    let own = match expr {
+        SpecExpr::Call(name, _) => usize::from(name == function),
+        _ => 0,
+    };
+    own + expr
+        .children()
+        .map(|child| count_self_calls(child, function))
+        .sum::<usize>()
 }
 
 fn is_zero_test(expr: &SpecExpr, measure: &str) -> bool {
@@ -420,51 +380,17 @@ fn validate_structural_recursion(
 }
 
 fn contains_measure_shadow(expr: &SpecExpr, measure: &str) -> bool {
-    match expr {
-        SpecExpr::Let(name, value, body) => {
-            name == measure
-                || contains_measure_shadow(value, measure)
-                || contains_measure_shadow(body, measure)
-        }
-        SpecExpr::Binary(_, lhs, rhs) => {
-            contains_measure_shadow(lhs, measure) || contains_measure_shadow(rhs, measure)
-        }
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            contains_measure_shadow(condition, measure)
-                || contains_measure_shadow(then_branch, measure)
-                || contains_measure_shadow(else_branch, measure)
-        }
-        SpecExpr::Call(_, args) | SpecExpr::List(args) => args
-            .iter()
-            .any(|value| contains_measure_shadow(value, measure)),
-        SpecExpr::Record { fields, .. } => fields
-            .iter()
-            .any(|(_, value)| contains_measure_shadow(value, measure)),
-        SpecExpr::Field(value, _) => contains_measure_shadow(value, measure),
-        SpecExpr::Index(array, index) => {
-            contains_measure_shadow(array, measure) || contains_measure_shadow(index, measure)
-        }
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            contains_measure_shadow(array, measure)
-                || contains_measure_shadow(index, measure)
-                || contains_measure_shadow(value, measure)
-        }
+    let binds_measure = match expr {
+        SpecExpr::Let(name, _, _) => name == measure,
         SpecExpr::For {
-            index,
-            accumulator,
-            initial,
-            invariant,
-            body,
-            ..
-        } => {
-            index == measure
-                || accumulator == measure
-                || contains_measure_shadow(initial, measure)
-                || contains_measure_shadow(invariant, measure)
-                || contains_measure_shadow(body, measure)
-        }
-        SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => false,
-    }
+            index, accumulator, ..
+        } => index == measure || accumulator == measure,
+        _ => false,
+    };
+    binds_measure
+        || expr
+            .children()
+            .any(|child| contains_measure_shadow(child, measure))
 }
 
 fn validate_recursive_branch(
@@ -534,72 +460,7 @@ fn validate_recursive_branch(
 fn replace_self_calls(expr: &SpecExpr, function: &str) -> SpecExpr {
     match expr {
         SpecExpr::Call(name, _) if name == function => SpecExpr::Number(0),
-        SpecExpr::Call(name, args) => SpecExpr::Call(
-            name.clone(),
-            args.iter()
-                .map(|argument| replace_self_calls(argument, function))
-                .collect(),
-        ),
-        SpecExpr::Binary(op, lhs, rhs) => SpecExpr::Binary(
-            op.clone(),
-            Box::new(replace_self_calls(lhs, function)),
-            Box::new(replace_self_calls(rhs, function)),
-        ),
-        SpecExpr::Let(name, value, body) => SpecExpr::Let(
-            name.clone(),
-            Box::new(replace_self_calls(value, function)),
-            Box::new(replace_self_calls(body, function)),
-        ),
-        SpecExpr::If(condition, then_branch, else_branch) => SpecExpr::If(
-            Box::new(replace_self_calls(condition, function)),
-            Box::new(replace_self_calls(then_branch, function)),
-            Box::new(replace_self_calls(else_branch, function)),
-        ),
-        SpecExpr::List(values) => SpecExpr::List(
-            values
-                .iter()
-                .map(|value| replace_self_calls(value, function))
-                .collect(),
-        ),
-        SpecExpr::Record { name, fields } => SpecExpr::Record {
-            name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(field, value)| (field.clone(), replace_self_calls(value, function)))
-                .collect(),
-        },
-        SpecExpr::Field(value, field) => {
-            SpecExpr::Field(Box::new(replace_self_calls(value, function)), field.clone())
-        }
-        SpecExpr::Index(array, index) => SpecExpr::Index(
-            Box::new(replace_self_calls(array, function)),
-            Box::new(replace_self_calls(index, function)),
-        ),
-        SpecExpr::ArrayUpdate(array, index, value) => SpecExpr::ArrayUpdate(
-            Box::new(replace_self_calls(array, function)),
-            Box::new(replace_self_calls(index, function)),
-            Box::new(replace_self_calls(value, function)),
-        ),
-        SpecExpr::For {
-            index,
-            start,
-            end,
-            accumulator,
-            initial,
-            invariant,
-            body,
-        } => SpecExpr::For {
-            index: index.clone(),
-            start: *start,
-            end: *end,
-            accumulator: accumulator.clone(),
-            initial: Box::new(replace_self_calls(initial, function)),
-            invariant: Box::new(replace_self_calls(invariant, function)),
-            body: Box::new(replace_self_calls(body, function)),
-        },
-        SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => {
-            expr.clone()
-        }
+        _ => expr.map_children(|child| replace_self_calls(child, function)),
     }
 }
 
@@ -668,47 +529,12 @@ fn type_error(span: Option<Span>, message: impl std::fmt::Display) -> String {
 fn mentions_result(expr: &SpecExpr) -> bool {
     match expr {
         SpecExpr::Ident(name) => name == "result",
-        SpecExpr::Binary(_, lhs, rhs) => mentions_result(lhs) || mentions_result(rhs),
-        SpecExpr::Let(_, value, body) => mentions_result(value) || mentions_result(body),
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            mentions_result(condition)
-                || mentions_result(then_branch)
-                || mentions_result(else_branch)
-        }
-        SpecExpr::Call(_, args) | SpecExpr::List(args) => args.iter().any(mentions_result),
-        SpecExpr::Index(array, index) => mentions_result(array) || mentions_result(index),
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            mentions_result(array) || mentions_result(index) || mentions_result(value)
-        }
-        SpecExpr::For {
-            initial,
-            invariant,
-            body,
-            ..
-        } => mentions_result(initial) || mentions_result(invariant) || mentions_result(body),
-        SpecExpr::Record { fields, .. } => fields.iter().any(|(_, value)| mentions_result(value)),
-        SpecExpr::Field(value, _) => mentions_result(value),
-        SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => false,
+        _ => expr.children().any(mentions_result),
     }
 }
 
 pub(crate) fn contains_for(expr: &SpecExpr) -> bool {
-    match expr {
-        SpecExpr::For { .. } => true,
-        SpecExpr::Binary(_, lhs, rhs) => contains_for(lhs) || contains_for(rhs),
-        SpecExpr::Let(_, value, body) => contains_for(value) || contains_for(body),
-        SpecExpr::If(condition, then_branch, else_branch) => {
-            contains_for(condition) || contains_for(then_branch) || contains_for(else_branch)
-        }
-        SpecExpr::Call(_, args) | SpecExpr::List(args) => args.iter().any(contains_for),
-        SpecExpr::Index(array, index) => contains_for(array) || contains_for(index),
-        SpecExpr::ArrayUpdate(array, index, value) => {
-            contains_for(array) || contains_for(index) || contains_for(value)
-        }
-        SpecExpr::Record { fields, .. } => fields.iter().any(|(_, value)| contains_for(value)),
-        SpecExpr::Field(value, _) => contains_for(value),
-        SpecExpr::Ident(_) | SpecExpr::Number(_) | SpecExpr::Bool(_) | SpecExpr::Text(_) => false,
-    }
+    matches!(expr, SpecExpr::For { .. }) || expr.children().any(contains_for)
 }
 
 /// The type of `expr`, checked against the names in scope (their types) and
