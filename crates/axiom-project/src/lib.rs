@@ -1350,12 +1350,24 @@ fn result_body(contract: &Contract) -> Result<&SpecExpr, String> {
     }
 }
 
+/// Replaces the parameters in `values` inside a callee body, without
+/// capture: a `let` or `for` name hides the parameter it shares a name with,
+/// and one that would capture a name in an argument is renamed first.
 fn substitute(expr: &SpecExpr, values: &HashMap<String, SpecExpr>) -> SpecExpr {
     match expr {
         SpecExpr::Ident(name) => values
             .get(name)
             .cloned()
             .unwrap_or_else(|| SpecExpr::Ident(name.clone())),
+        SpecExpr::Let(name, value, body) => {
+            let value = substitute(value, values);
+            let (names, nested) = bind(&[name], body, values);
+            SpecExpr::Let(
+                names[0].clone(),
+                Box::new(value),
+                Box::new(substitute(body, &nested)),
+            )
+        }
         SpecExpr::For {
             index,
             start,
@@ -1365,22 +1377,87 @@ fn substitute(expr: &SpecExpr, values: &HashMap<String, SpecExpr>) -> SpecExpr {
             invariant,
             body,
         } => {
-            let mut nested = values.clone();
-            nested.remove(index);
-            nested.remove(accumulator);
+            let initial = substitute(initial, values);
+            let scope = SpecExpr::List(vec![invariant.as_ref().clone(), body.as_ref().clone()]);
+            let (names, nested) = bind(&[index, accumulator], &scope, values);
             SpecExpr::For {
-                index: index.clone(),
+                index: names[0].clone(),
                 start: *start,
                 end: *end,
-                accumulator: accumulator.clone(),
-                initial: Box::new(substitute(initial, values)),
+                accumulator: names[1].clone(),
+                initial: Box::new(initial),
                 invariant: Box::new(substitute(invariant, &nested)),
                 body: Box::new(substitute(body, &nested)),
             }
         }
-        SpecExpr::Text(_) | SpecExpr::Field(_, _) => expr.clone(),
         _ => expr.map_children(|child| substitute(child, values)),
     }
+}
+
+/// The names `binders` take inside `scope`, and the substitutions to apply
+/// there. A binder hides the parameter of the same name; a binder that
+/// would capture a name used by a substituted argument gets a fresh name.
+fn bind(
+    binders: &[&String],
+    scope: &SpecExpr,
+    values: &HashMap<String, SpecExpr>,
+) -> (Vec<String>, HashMap<String, SpecExpr>) {
+    let mut nested = values.clone();
+    for binder in binders {
+        nested.remove(*binder);
+    }
+    let mut taken = HashSet::new();
+    for value in nested.values() {
+        collect_names(value, &mut taken);
+    }
+    if binders.iter().all(|binder| !taken.contains(*binder)) {
+        return (
+            binders.iter().map(|binder| (*binder).clone()).collect(),
+            nested,
+        );
+    }
+    collect_names(scope, &mut taken);
+    taken.extend(binders.iter().map(|binder| (*binder).clone()));
+    let mut names = Vec::with_capacity(binders.len());
+    for binder in binders {
+        let captures = nested.values().any(|value| mentions_name(value, binder));
+        if !captures {
+            names.push((*binder).clone());
+            continue;
+        }
+        let fresh = (1..)
+            .map(|n| format!("{binder}_{n}"))
+            .find(|candidate| !taken.contains(candidate))
+            .expect("an unused name exists");
+        taken.insert(fresh.clone());
+        nested.insert((*binder).clone(), SpecExpr::Ident(fresh.clone()));
+        names.push(fresh);
+    }
+    (names, nested)
+}
+
+/// Every identifier, binder and called name in `expr`.
+fn collect_names(expr: &SpecExpr, names: &mut HashSet<String>) {
+    match expr {
+        SpecExpr::Ident(name) | SpecExpr::Let(name, _, _) | SpecExpr::Call(name, _) => {
+            names.insert(name.clone());
+        }
+        SpecExpr::For {
+            index, accumulator, ..
+        } => {
+            names.insert(index.clone());
+            names.insert(accumulator.clone());
+        }
+        _ => {}
+    }
+    for child in expr.children() {
+        collect_names(child, names);
+    }
+}
+
+fn mentions_name(expr: &SpecExpr, name: &str) -> bool {
+    matches!(expr, SpecExpr::Ident(ident) if ident == name)
+        || expr.children().any(|child| mentions_name(child, name))
 }
 
 fn expand_components(
@@ -2174,6 +2251,88 @@ fn validate_elements(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn ident(name: &str) -> SpecExpr {
+        SpecExpr::Ident(name.to_string())
+    }
+
+    #[test]
+    fn substitution_renames_loop_names_that_would_capture_an_argument() {
+        // for i in 0..3 with acc = a { acc +% i }, called with a := i +% acc
+        let body = SpecExpr::For {
+            index: "i".into(),
+            start: 0,
+            end: 3,
+            accumulator: "acc".into(),
+            initial: Box::new(ident("a")),
+            invariant: Box::new(SpecExpr::Bool(true)),
+            body: Box::new(SpecExpr::Binary(
+                axiom_parser::BinaryOp::AddWrap,
+                Box::new(ident("acc")),
+                Box::new(SpecExpr::Binary(
+                    axiom_parser::BinaryOp::AddWrap,
+                    Box::new(ident("i")),
+                    Box::new(ident("a")),
+                )),
+            )),
+        };
+        let argument = SpecExpr::Binary(
+            axiom_parser::BinaryOp::AddWrap,
+            Box::new(ident("i")),
+            Box::new(ident("acc")),
+        );
+        let values = HashMap::from([("a".to_string(), argument.clone())]);
+        let SpecExpr::For {
+            index,
+            accumulator,
+            initial,
+            body,
+            ..
+        } = substitute(&body, &values)
+        else {
+            panic!("expected a loop");
+        };
+        assert_eq!((index.as_str(), accumulator.as_str()), ("i_1", "acc_1"));
+        assert_eq!(*initial, argument);
+        assert_eq!(
+            *body,
+            SpecExpr::Binary(
+                axiom_parser::BinaryOp::AddWrap,
+                Box::new(ident("acc_1")),
+                Box::new(SpecExpr::Binary(
+                    axiom_parser::BinaryOp::AddWrap,
+                    Box::new(ident("i_1")),
+                    Box::new(argument),
+                )),
+            )
+        );
+    }
+
+    #[test]
+    fn substitution_keeps_names_that_capture_nothing() {
+        let body = SpecExpr::Let(
+            "t".into(),
+            Box::new(SpecExpr::Number(2)),
+            Box::new(SpecExpr::Binary(
+                axiom_parser::BinaryOp::AddWrap,
+                Box::new(ident("a")),
+                Box::new(ident("t")),
+            )),
+        );
+        let values = HashMap::from([("a".to_string(), ident("x"))]);
+        assert_eq!(
+            substitute(&body, &values),
+            SpecExpr::Let(
+                "t".into(),
+                Box::new(SpecExpr::Number(2)),
+                Box::new(SpecExpr::Binary(
+                    axiom_parser::BinaryOp::AddWrap,
+                    Box::new(ident("x")),
+                    Box::new(ident("t")),
+                )),
+            )
+        );
+    }
 
     #[test]
     fn config_comments_skip_quoted_hashes() {

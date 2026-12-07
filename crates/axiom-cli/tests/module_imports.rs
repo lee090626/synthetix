@@ -219,3 +219,74 @@ fn a_list_rule_is_imported_and_called_as_in_one_file() {
     assert!(text.contains("unknown contract call `discount`"), "{text}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Old-syntax projects whose callee bodies bind names or read `.length`:
+/// inlining a call must substitute the caller's arguments exactly.
+const LEGACY_CONFIG: &str = "[project]\nentry = \"main.ax\"\ntarget = \"web\"\n";
+
+#[test]
+fn a_callee_let_that_reuses_a_parameter_name_hides_the_argument() {
+    let dir = project(
+        "let-shadow",
+        &[
+            ("synthetix.toml", LEGACY_CONFIG),
+            (
+                "lib.ax",
+                "export contract f(x: u32) -> u32 { ensures result == let x = 1 in x; }\n",
+            ),
+            (
+                "main.ax",
+                "import { f } from \"./lib.ax\";\ncontract g(y: u32) -> u32 { ensures result == f(y); }\n",
+            ),
+        ],
+    );
+    let (ok, text) = check(&dir);
+    assert!(ok, "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_callee_let_does_not_capture_a_caller_argument_of_the_same_name() {
+    let dir = project(
+        "let-capture",
+        &[
+            ("synthetix.toml", LEGACY_CONFIG),
+            (
+                "lib.ax",
+                "export contract f(a: u32) -> u32 { ensures result == let t = 2 in a +% t; }\n",
+            ),
+            (
+                "main.ax",
+                "import { f } from \"./lib.ax\";\ncontract g(t: u32) -> u32 { ensures result == f(t); }\n",
+            ),
+        ],
+    );
+    let (ok, text) = check(&dir);
+    assert!(ok, "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Passing whole arrays between rules is not supported yet; the caller must
+/// get that message, not a type error about the callee's parameter name.
+#[test]
+fn a_callee_length_reads_the_callers_array() {
+    let dir = project(
+        "length-arg",
+        &[
+            ("synthetix.toml", LEGACY_CONFIG),
+            (
+                "lib.ax",
+                "export contract len(a: [u32; 3]) -> u32 { ensures result == a.length; }\n",
+            ),
+            (
+                "main.ax",
+                "import { len } from \"./lib.ax\";\ncontract outer(b: [u32; 3]) -> u32 { ensures result == len(b); }\n",
+            ),
+        ],
+    );
+    let (ok, text) = check(&dir);
+    assert!(!ok, "{text}");
+    assert!(!text.contains("unknown identifier"), "{text}");
+    assert!(text.contains("cannot pass fixed arrays yet"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
