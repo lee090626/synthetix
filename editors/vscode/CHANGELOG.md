@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.1.0 - 2026-12-07
+
+A minor release. The VS Code extension has no functional changes. The CLI adds `axiom init` and an `emit` project setting; see the main changelog for details.
+
 ## 6.0.5 - 2026-12-06
 
 A patch release. The VS Code extension has no functional changes. The release removes unused internal code from the language tools; see the main changelog for details.

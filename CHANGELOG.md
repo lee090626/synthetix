@@ -1,11 +1,22 @@
 # Changelog
 
-## Unreleased
+## 6.1.0 - 2026-12-07
+
+A minor release that adds `axiom init`, which sets up proven rules inside an app you already have, in that app's language. Projects that build today build the same way, and the language's syntax and verification results are unchanged.
 
 ### Added
 
 - `axiom init` sets up proven rules inside an app you already have. Run it in the app's root folder: it reads the app's language from `package.json`, `Cargo.toml`, `pyproject.toml`, `setup.py`, `requirements.txt` or `go.mod`, creates a `rules/` folder with two starter rules, and prints the import line for that language (with the app's Go module path). If it finds more than one language or none, it asks you to choose with `--emit`, and it never writes into a folder that is not empty.
 - `emit = "js"` (or `rust`, `python`, `go`) in `[project]` of `synthetix.toml` sets the language `axiom build` writes library files for. `--emit` on the command line still wins. Projects without the setting build as before.
+
+### Changed
+
+- Lean export: a rule whose answer divides by an input with at most 64 possible values (for example `people` from 1 to 50), or multiplies such an input by a non-literal value, is now proven case by case from the start instead of only after the whole proof times out. In local measurements, `leftover` in `examples/split-bill` went from 319 s to 143 s. If a case-by-case proof is not PROVED, the whole proof decides the result, as before.
+- CI and the release workflow run in parallel shards with shared caches; release tests run only on tags.
+
+### Fixed
+
+- Lean export: in a case-by-case proof, the case where a `need` line fails could stay unproven because `simp` rewrote the goal before using the assumption. It is now closed directly (seen in `share__core` of `examples/any-length` and `split__core`).
 
 ## 6.0.5 - 2026-12-06
 
