@@ -13,7 +13,7 @@
 //! line numbers. Arithmetic must provably stay within `0..=u32::MAX` using the
 //! `need` bounds; see [`check_ranges`].
 
-use crate::ast::{BinaryOp, Contract, SpecExpr, Type};
+use crate::ast::{BinaryOp, Contract, MAX_EXPR_DEPTH, SpecExpr, Type};
 use crate::lexer::{Lexer, Token};
 
 /// Returns true when the first meaningful line is a simple-syntax header:
@@ -464,7 +464,8 @@ fn rule_line(
         lists: &block.lists,
     };
     let expr = |text: &str| -> Result<String, String> {
-        let translated = substitute(&expression(text, line_no, &ctx)?, &block.names);
+        let translated =
+            substitute_within(&expression(text, line_no, &ctx)?, &block.names, line_no)?;
         // Rules are joined onto the block's last line, so check each here
         // where the line number is still the user's.
         crate::parser::Parser::check_expression(&translated).map_err(|error| {
@@ -553,6 +554,13 @@ fn rule_line(
         } else {
             expr(value)?
         };
+        // The `->` lines become one `if ... else` chain, a level each: past
+        // the limit the rule can never be read, so stop before building it.
+        if block.rules.len() >= MAX_EXPR_DEPTH {
+            return Err(format!(
+                "line {line_no}: a rule may have at most {MAX_EXPR_DEPTH} `->` lines (each adds a level); split it into smaller rules"
+            ));
+        }
         block.rules.push(Rule {
             index,
             line_no,
@@ -595,10 +603,85 @@ fn named_value(line: &str) -> Option<(&str, &str)> {
     (simple && !value.starts_with('=')).then_some((name, value.trim()))
 }
 
+/// The most characters one expression may have once its names, `min` and
+/// `max` are written out. A name used twice copies its value twice, so a
+/// chain of `b = a + a` lines doubles at each line; this stops it early.
+pub(crate) const MAX_EXPRESSION_TEXT: usize = 64 * 1024;
+
+/// The parser's "nested too deeply" error for `line_no`. The text rewrites
+/// below recurse once per nested call; past [`MAX_EXPR_DEPTH`] levels the
+/// parser would refuse the result anyway, so they stop there.
+pub(crate) fn nested_too_deeply(line_no: usize) -> String {
+    format!("line {line_no}: {}", crate::parser::too_deep())
+}
+
+/// How many `(` are still open at the end of `text`; fails on a `)` with no
+/// `(`, or once more are open at a time than the parser accepts. The
+/// rewrites below recurse once per open `(` level, so this check comes first.
+pub(crate) fn paren_depth(text: &str, line_no: usize) -> Result<usize, String> {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        // A text answer such as `"a)"` holds parentheses that are not,
+        // and `\"` inside one does not end it.
+        if quoted {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        if c == '"' {
+            quoted = true;
+            continue;
+        }
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| format!("line {line_no}: `)` has no matching `(`"))?;
+            }
+            _ => {}
+        }
+        if depth > crate::parser::MAX_OPEN_PARENS {
+            return Err(format!(
+                "line {line_no}: this expression has too many parentheses open at once (more than {}); remove extra parentheses, or give parts a name",
+                crate::parser::MAX_OPEN_PARENS
+            ));
+        }
+    }
+    Ok(depth)
+}
+
+pub(crate) fn too_long(line_no: usize) -> String {
+    format!(
+        "line {line_no}: this expression is too large (more than {MAX_EXPRESSION_TEXT} characters once each name, `min` and `max` is written out in full); split it into smaller rules"
+    )
+}
+
 /// Replaces whole-word uses of earlier names with their values.
 fn substitute(text: &str, names: &[(String, String)]) -> String {
+    replace_words(text, names, usize::MAX).unwrap_or_default()
+}
+
+/// [`substitute`] for user expressions: fails as soon as the result passes
+/// [`MAX_EXPRESSION_TEXT`], before it is built in full.
+fn substitute_within(
+    text: &str,
+    names: &[(String, String)],
+    line_no: usize,
+) -> Result<String, String> {
+    replace_words(text, names, MAX_EXPRESSION_TEXT).ok_or_else(|| too_long(line_no))
+}
+
+/// Whole-word replacement; `None` once the output passes `limit` bytes.
+fn replace_words(text: &str, names: &[(String, String)], limit: usize) -> Option<String> {
     if names.is_empty() {
-        return text.to_string();
+        return (text.len() <= limit).then(|| text.to_string());
     }
     let mut out = String::new();
     let mut word = String::new();
@@ -616,9 +699,12 @@ fn substitute(text: &str, names: &[(String, String)]) -> String {
             flush(&mut word, &mut out);
             out.push(c);
         }
+        if out.len() > limit {
+            return None;
+        }
     }
     flush(&mut word, &mut out);
-    out
+    (out.len() <= limit).then_some(out)
 }
 
 fn import(rest: &str, line_no: usize) -> Result<String, String> {
@@ -787,7 +873,7 @@ fn page_line(
             decimals: places,
             lists: &list_names,
         };
-        Ok(substitute(&expression(text, line_no, &ctx)?, &yes_no))
+        substitute_within(&expression(text, line_no, &ctx)?, &yes_no, line_no)
     };
     match word {
         "save" if rest.contains("= table of ") => {
@@ -1351,7 +1437,7 @@ pub fn check_ranges(
     };
     let mut facts = Facts {
         limits,
-        calls: known.to_vec(),
+        calls: known,
         bounds: contract
             .params
             .iter()
@@ -1382,9 +1468,11 @@ pub fn check_ranges(
 
 /// What is known about the inputs: value bounds and answers of earlier rules.
 #[derive(Clone)]
-struct Facts {
+struct Facts<'a> {
     limits: (i128, i128),
-    calls: Vec<(String, i128, i128)>,
+    /// Borrowed: a project's every earlier rule, so copying it for each rule
+    /// (and each `if` branch) would cost the square of the rule count.
+    calls: &'a [(String, i128, i128)],
     bounds: Vec<(String, i128, i128)>,
     /// Bounds on whole expressions, like `need sum(part) >= 1`.
     exprs: Vec<(SpecExpr, i128, i128)>,
@@ -1393,7 +1481,7 @@ struct Facts {
     order: Vec<(String, String, bool)>,
 }
 
-impl Facts {
+impl Facts<'_> {
     /// Records what `expr` being `holds` implies.
     fn learn(&mut self, expr: &SpecExpr, holds: bool) {
         let SpecExpr::Binary(op, left, right) = expr else {
@@ -1879,24 +1967,17 @@ fn expression(text: &str, line_no: usize, ctx: &Ctx) -> Result<String, String> {
     if text.is_empty() {
         return Err(format!("line {line_no}: missing value"));
     }
-    let mut depth = 0i32;
-    for c in text.chars() {
-        depth += match c {
-            '(' => 1,
-            ')' => -1,
-            _ => 0,
-        };
-        if depth < 0 {
-            return Err(format!("line {line_no}: `)` has no matching `(`"));
-        }
+    if text.len() > MAX_EXPRESSION_TEXT {
+        return Err(too_long(line_no));
     }
+    let depth = paren_depth(text, line_no)?;
     if depth > 0 {
         return Err(format!("line {line_no}: a `(` is not closed; add `)`"));
     }
     let text = rewrite_lists(text, ctx.lists, None, line_no)?.0;
     let text = expand_round(&text, ctx.signed, ctx.decimals, line_no)?;
     let text = expand_up(&text, ctx.signed, ctx.decimals, line_no)?;
-    let text = expand_negatives(&text, ctx.signed, line_no)?;
+    let text = expand_negatives(&text, ctx.signed, line_no, 0)?;
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut index = 0;
@@ -1982,13 +2063,33 @@ fn expression(text: &str, line_no: usize, ctx: &Ctx) -> Result<String, String> {
         }
         index += 1;
     }
-    expand_min_max(&out, line_no)
+    expand_min_max(&out, line_no, 0)
 }
 
 /// Rewrites a minus sign in front of a value (`-5`, `-x`, `-(a + b)`) into
 /// `(0 - value)`. Only rules that can be negative allow it.
-fn expand_negatives(text: &str, signed: bool, line_no: usize) -> Result<String, String> {
+fn expand_negatives(
+    text: &str,
+    signed: bool,
+    line_no: usize,
+    nesting: usize,
+) -> Result<String, String> {
     let chars: Vec<char> = text.chars().collect();
+    negatives_in(&chars, signed, line_no, nesting)
+}
+
+/// [`expand_negatives`] on borrowed characters, so nested `-(...)` do not
+/// copy the rest of the text at each level.
+fn negatives_in(
+    chars: &[char],
+    signed: bool,
+    line_no: usize,
+    nesting: usize,
+) -> Result<String, String> {
+    // Each `-(...)` becomes `(0 - (...))`, one level deeper.
+    if nesting > MAX_EXPR_DEPTH {
+        return Err(nested_too_deeply(line_no));
+    }
     let mut out = String::new();
     let mut index = 0;
     while index < chars.len() {
@@ -2032,10 +2133,9 @@ fn expand_negatives(text: &str, signed: bool, line_no: usize) -> Result<String, 
         if end == start {
             return Err(format!("line {line_no}: expected a value after `-`"));
         }
-        let operand: String = chars[start..end].iter().collect();
         out.push_str(&format!(
             "(0 - {})",
-            expand_negatives(&operand, signed, line_no)?
+            negatives_in(&chars[start..end], signed, line_no, nesting + 1)?
         ));
         index = end;
     }
@@ -2346,9 +2446,52 @@ fn expand_division(
     line_no: usize,
     rewrite: &dyn Fn(&str, &str) -> Result<String, String>,
 ) -> Result<String, String> {
-    let Some(start) = find_word_call(text, name) else {
-        return Ok(text.to_string());
-    };
+    divisions_within(text, name, line_no, rewrite, 0)
+}
+
+/// [`expand_division`] for `text` inside `nesting` calls. A rewrite writes
+/// a part twice (`b` in `(a + b / 2) / b`), so nested calls double the text:
+/// each result is checked against [`MAX_EXPRESSION_TEXT`] as it is built.
+fn divisions_within(
+    text: &str,
+    name: &str,
+    line_no: usize,
+    rewrite: &dyn Fn(&str, &str) -> Result<String, String>,
+    nesting: usize,
+) -> Result<String, String> {
+    if nesting > MAX_EXPR_DEPTH {
+        return Err(nested_too_deeply(line_no));
+    }
+    // Calls side by side are handled in this loop, not by recursing on the
+    // rest of the text, so only nesting deepens the stack.
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = find_word_call(rest, name) {
+        let (written, call) = rewrite_one_division(rest, start, name, line_no, rewrite, nesting)?;
+        out.push_str(&rest[..start]);
+        out.push_str(&written);
+        if out.len() > MAX_EXPRESSION_TEXT {
+            return Err(too_long(line_no));
+        }
+        rest = &rest[call..];
+    }
+    out.push_str(rest);
+    if out.len() > MAX_EXPRESSION_TEXT {
+        return Err(too_long(line_no));
+    }
+    Ok(out)
+}
+
+/// Rewrites the call at `start` in `text`: the rewritten call, and the
+/// index just past its `)`.
+fn rewrite_one_division(
+    text: &str,
+    start: usize,
+    name: &str,
+    line_no: usize,
+    rewrite: &dyn Fn(&str, &str) -> Result<String, String>,
+    nesting: usize,
+) -> Result<(String, usize), String> {
     let open = start + text[start..].find('(').unwrap_or_default();
     let mut depth = 0;
     let mut close = None;
@@ -2372,14 +2515,21 @@ fn expand_division(
             "line {line_no}: {name} takes a division, like `{name}(price / 3)`"
         ));
     };
-    let top = expand_division(text[open + 1..slash].trim(), name, line_no, rewrite)?;
-    let bottom = expand_division(text[slash + 1..close].trim(), name, line_no, rewrite)?;
-    Ok(format!(
-        "{}{}{}",
-        &text[..start],
-        rewrite(&top, &bottom)?,
-        expand_division(&text[close + 1..], name, line_no, rewrite)?
-    ))
+    let top = divisions_within(
+        text[open + 1..slash].trim(),
+        name,
+        line_no,
+        rewrite,
+        nesting + 1,
+    )?;
+    let bottom = divisions_within(
+        text[slash + 1..close].trim(),
+        name,
+        line_no,
+        rewrite,
+        nesting + 1,
+    )?;
+    Ok((rewrite(&top, &bottom)?, close + 1))
 }
 
 /// Finds `name(` where `name` starts a word.
@@ -2393,8 +2543,13 @@ fn find_word_call(text: &str, name: &str) -> Option<usize> {
     })
 }
 
-/// Rewrites `min(a, b)` and `max(a, b)` into conditionals.
-fn expand_min_max(text: &str, line_no: usize) -> Result<String, String> {
+/// `min` and `max` nested deeper than this always pass
+/// [`MAX_EXPRESSION_TEXT`]: each level writes the one inside it twice.
+const MAX_MIN_MAX_NESTING: usize = 16;
+
+/// Rewrites `min(a, b)` and `max(a, b)` into conditionals. `nesting` is how
+/// many calls `text` sits inside.
+fn expand_min_max(text: &str, line_no: usize, nesting: usize) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = text;
     while let Some(position) = find_call(rest) {
@@ -2429,8 +2584,17 @@ fn expand_min_max(text: &str, line_no: usize) -> Result<String, String> {
                 "line {line_no}: min and max take two values, like `min(a, b)`"
             ));
         };
-        let first = expand_min_max(call[open + 1..comma].trim(), line_no)?;
-        let second = expand_min_max(call[comma + 1..close].trim(), line_no)?;
+        // 2^17 copies of even a one-letter argument pass the limit: stop
+        // before descending further, which would rescan the text per level.
+        if nesting >= MAX_MIN_MAX_NESTING {
+            return Err(too_long(line_no));
+        }
+        let first = expand_min_max(call[open + 1..comma].trim(), line_no, nesting + 1)?;
+        let second = expand_min_max(call[comma + 1..close].trim(), line_no, nesting + 1)?;
+        // Each argument is written twice, so nested calls double the text.
+        if out.len() + 2 * (first.len() + second.len()) > MAX_EXPRESSION_TEXT {
+            return Err(too_long(line_no));
+        }
         out.push_str(&format!(
             "(if {first} {comparison} {second} {{ {first} }} else {{ {second} }})"
         ));

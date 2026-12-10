@@ -415,6 +415,33 @@ More types:
   `a - b` with nothing about `a` and `b` is rejected with an input that breaks
   it.
 
+### Size limits
+
+Synthetix refuses a rule that is too big to check quickly and safely, before
+it proves anything:
+
+- One expression may be at most 200 levels deep. Each `+` in
+  `x + x + ... + x` adds a level and the answer line adds one more, so 199
+  terms is the most. Each `->` line of a rule also adds a level, so a rule
+  has at most 200 `->` lines, and many `->` lines leave less room for each
+  one. Give parts a name, or
+  split the rule.
+- At most 390 parentheses may be open at once in one expression. A rule's
+  `->` lines and operators also count toward a limit of 400 parts open at
+  once, so a rule with many `->` lines allows fewer parentheses.
+- One expression may be at most 65536 bytes once each name, `min`, `max`,
+  `round`, `up`, negative number and record passed to a rule is written out
+  (a plain English letter is one byte; most Korean letters are three). A name used twice is written out twice, so lines like
+  `b = a + a`, `c = b + b` double at each line; so does `round` or `min`
+  inside another.
+- A rule that uses other rules may be at most 20000 parts and 200 levels deep
+  once the rules it uses are written out in its place.
+- At most 64 rules may form a chain where each uses the next.
+- A record may hold at most 256 numbers once the records inside it are
+  written out, and may hold records nested at most 16 deep.
+- At most 64 files may form a chain where each names the next in a `from`
+  line.
+
 ## Pages
 
 ```
@@ -557,6 +584,7 @@ state: {"item":2,"price":42}
 | `effect ... cannot be used in a rule` | Call the effect from a page's `when` line (`x = name(...)`) |
 | `page expressions cannot call name` | Set the value with `x = name(...)` on a `when` line |
 | `an effect takes and answers u32, i32 or bool` | Use one of the three types |
+| `nested too deeply`, `too large`, `too many parentheses`, `chain of more than 64 rules` | See [Size limits](#size-limits): give parts a name, or split the rule |
 
 On a failed build, earlier verified output is removed, so a broken rule never
 keeps serving an old result. Fix the file and save; `axiom dev` rebuilds and

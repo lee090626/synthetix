@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+The VS Code extension has no functional changes. The language tools now reject very large expressions with a message instead of crashing or running without end; see the main changelog for details.
+
 ## 6.1.1 - 2026-12-07
 
 A patch release. The VS Code extension has no functional changes. The language tools fix how a call to a rule from another file is inlined in the old internal syntax; see the main changelog for details.

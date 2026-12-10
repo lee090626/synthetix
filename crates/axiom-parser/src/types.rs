@@ -35,6 +35,7 @@
 
 use crate::ast::{ChoiceType, RecordAnswer};
 use crate::simple::{check_name, strip_comment};
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use crate::{AnswerRange, FromReader, ImportCache};
@@ -69,11 +70,15 @@ enum Def {
 
 struct Types {
     defs: Vec<(String, Def)>,
+    /// Where each type sits in `defs`, by name.
+    by_name: HashMap<String, usize>,
+    /// The choice each value belongs to, and its place there.
+    by_value: HashMap<String, (usize, usize)>,
 }
 
 impl Types {
     fn get(&self, name: &str) -> Option<&Def> {
-        self.defs.iter().find(|(n, _)| n == name).map(|(_, d)| d)
+        self.by_name.get(name).map(|&at| &self.defs[at].1)
     }
 
     fn choice(&self, name: &str) -> Option<ChoiceType> {
@@ -122,13 +127,9 @@ impl Types {
 
     /// The choice that has `value`, and its place.
     fn value(&self, value: &str) -> Option<(&str, usize)> {
-        self.defs.iter().find_map(|(name, def)| match def {
-            Def::Choice(values) => values
-                .iter()
-                .position(|v| v == value)
-                .map(|at| (name.as_str(), at)),
-            Def::Record(_) => None,
-        })
+        self.by_value
+            .get(value)
+            .map(|&(def, at)| (self.defs[def].0.as_str(), at))
     }
 }
 
@@ -473,6 +474,13 @@ fn imported<B: Clone + PartialEq + Eq + Hash>(
     chain: &mut Vec<B>,
     cache: &mut ImportCache<B>,
 ) -> Result<(String, Vec<AnswerRange>), String> {
+    // Each `from` file is read by a nested call: bound the chain, and so
+    // the stack, as the project's own import walk does.
+    if chain.len() >= MAX_IMPORT_CHAIN {
+        return Err(format!(
+            "more than {MAX_IMPORT_CHAIN} files name one another in a chain of `from` lines; shorten the chain"
+        ));
+    }
     chain.push(base.clone());
     let mut lines: Vec<String> = source.lines().map(String::from).collect();
     let mut added: Vec<String> = Vec::new();
@@ -734,6 +742,7 @@ fn answer_choice(block: &[String], types: &Types) -> Option<String> {
 /// Reads every `type` block and blanks its lines.
 fn read_types(lines: &mut [String]) -> Result<Types, String> {
     let mut defs: Vec<(String, Def, usize)> = Vec::new();
+    let mut declared: HashSet<String> = HashSet::new();
     let mut index = 0;
     while index < lines.len() {
         let text = strip_comment(&lines[index]).to_string();
@@ -823,44 +832,63 @@ fn read_types(lines: &mut [String]) -> Result<Types, String> {
             (rest.trim().to_string(), Def::Record(fields))
         };
         check_name(&name, line_no)?;
-        if defs.iter().any(|(n, _, _)| *n == name) {
+        if !declared.insert(name.clone()) {
             return Err(error(line_no, format!("type `{name}` is declared twice")));
         }
         defs.push((name, def, line_no));
     }
 
     // Field types may name a choice declared later.
-    let names: Vec<(String, bool)> = defs
-        .iter()
-        .map(|(n, d, _)| (n.clone(), matches!(d, Def::Choice(_))))
-        .collect();
     for (_, def, _) in &mut defs {
         if let Def::Record(fields) = def {
             for (_, ty) in fields.iter_mut() {
                 let Some(written) = ty.take() else { continue };
                 let (t, l) = written.rsplit_once('@').unwrap();
                 let l: usize = l.parse().unwrap();
-                match names.iter().find(|(n, _)| n == t) {
-                    Some(_) => *ty = Some(format!("{t}@{l}")),
-                    None => return Err(error(l, format!("there is no type `{t}`"))),
+                if !declared.contains(t) {
+                    return Err(error(l, format!("there is no type `{t}`")));
                 }
+                *ty = Some(format!("{t}@{l}"));
             }
         }
     }
+    // Each record's fields, by name: the type each holds and its line
+    // (`None` for a number).
+    let fields_of: HashMap<&str, Vec<Option<(&str, usize)>>> = defs
+        .iter()
+        .filter_map(|(name, def, _)| match def {
+            Def::Record(fields) => Some((
+                name.as_str(),
+                fields
+                    .iter()
+                    .map(|(_, ty)| {
+                        let (t, l) = ty.as_deref()?.rsplit_once('@')?;
+                        Some((t, l.parse::<usize>().unwrap_or_default()))
+                    })
+                    .collect(),
+            )),
+            Def::Choice(_) => None,
+        })
+        .collect();
     // A record may hold another record, but not itself.
-    for (name, def, _) in &defs {
-        let Def::Record(fields) = def else { continue };
-        for (_, ty) in fields {
-            let Some((t, l)) = ty.as_deref().and_then(|t| t.rsplit_once('@')) else {
-                continue;
-            };
-            let mut path = vec![name.as_str(), t];
-            if holds(&defs, t, name, &mut path) {
-                return Err(error(
-                    l.parse::<usize>().unwrap(),
-                    format!("a record cannot hold itself yet ({})", path.join(" holds ")),
-                ));
-            }
+    let records: Vec<&str> = defs
+        .iter()
+        .filter(|(_, def, _)| matches!(def, Def::Record(_)))
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    if let Some((path, line)) = record_cycle(&fields_of, &records) {
+        return Err(error(
+            line,
+            format!("a record cannot hold itself yet ({})", path.join(" holds ")),
+        ));
+    }
+    // Records inside a record are written out in place: bound how many
+    // numbers that makes, and how deep it goes, before anything does it.
+    let mut sizes = HashMap::new();
+    for (name, def, line_no) in &defs {
+        if matches!(def, Def::Record(_)) {
+            record_size(&fields_of, name, 0, &mut sizes)
+                .map_err(|message| error(*line_no, format!("`{name}` {message}")))?;
         }
     }
     for (_, def, _) in &mut defs {
@@ -875,55 +903,146 @@ fn read_types(lines: &mut [String]) -> Result<Types, String> {
         }
     }
     // A value names one thing in the file.
-    let mut seen: Vec<(&str, &str)> = Vec::new();
-    for (name, def, line_no) in &defs {
+    let mut by_value: HashMap<String, (usize, usize)> = HashMap::new();
+    for (def_at, (_, def, line_no)) in defs.iter().enumerate() {
         if let Def::Choice(values) = def {
-            for value in values {
-                if let Some((_, other)) = seen.iter().find(|(v, _)| v == value) {
+            for (at, value) in values.iter().enumerate() {
+                if let Some(&(other, _)) = by_value.get(value) {
+                    let other = &defs[other].0;
                     return Err(error(
                         *line_no,
                         format!("`{value}` is already a value of `{other}`"),
                     ));
                 }
-                if defs.iter().any(|(n, _, _)| n == value) {
+                if declared.contains(value) {
                     return Err(error(*line_no, format!("`{value}` is also a type name")));
                 }
-                seen.push((value, name));
+                by_value.insert(value.clone(), (def_at, at));
             }
         }
     }
+    let by_name = defs
+        .iter()
+        .enumerate()
+        .map(|(at, (n, _, _))| (n.clone(), at))
+        .collect();
     Ok(Types {
         defs: defs.into_iter().map(|(n, d, _)| (n, d)).collect(),
+        by_name,
+        by_value,
     })
 }
 
-/// Whether record `from` holds `target`, directly or through its fields;
-/// `path` gets the records on the way.
-fn holds<'a>(
-    defs: &'a [(String, Def, usize)],
-    from: &'a str,
-    target: &str,
-    path: &mut Vec<&'a str>,
-) -> bool {
-    let Some((_, Def::Record(fields), _)) = defs.iter().find(|(n, _, _)| n == from) else {
-        return false;
-    };
-    for (_, ty) in fields {
-        let Some(t) = ty.as_deref() else { continue };
-        let t = t.rsplit_once('@').map_or(t, |(t, _)| t);
-        if t == target {
-            return true;
-        }
-        if path.contains(&t) {
+/// A chain of records that holds its own first record, and the line of the
+/// field that starts it; `None` when no record holds itself. One depth-first
+/// walk with its own stack: each record is visited once, so records holding
+/// the same record twice at each level cost no more than a chain.
+fn record_cycle<'a>(
+    fields_of: &HashMap<&'a str, Vec<Option<(&'a str, usize)>>>,
+    records: &[&'a str],
+) -> Option<(Vec<&'a str>, usize)> {
+    // Records being walked (on `stack`) and records done.
+    let mut open: HashSet<&str> = HashSet::new();
+    let mut done: HashSet<&str> = HashSet::new();
+    for &root in records {
+        if done.contains(root) {
             continue;
         }
-        path.push(t);
-        if holds(defs, t, target, path) {
-            return true;
+        // Each entry: a record, the next field to look at, and the line of
+        // the field the walk went down from it.
+        let mut stack: Vec<(&str, usize, usize)> = vec![(root, 0, 0)];
+        open.insert(root);
+        while let Some(top) = stack.last_mut() {
+            let (record, next) = (top.0, top.1);
+            let fields = fields_of.get(record).map_or(&[][..], Vec::as_slice);
+            let Some(field) = fields.get(next) else {
+                open.remove(record);
+                done.insert(record);
+                stack.pop();
+                continue;
+            };
+            top.1 += 1;
+            let Some((t, line)) = *field else { continue };
+            if !fields_of.contains_key(t) || done.contains(t) {
+                continue;
+            }
+            if open.contains(t) {
+                let start = stack.iter().position(|(r, _, _)| *r == t).unwrap_or(0);
+                let mut path: Vec<&str> = stack[start..].iter().map(|(r, _, _)| *r).collect();
+                // A record holding itself directly reads `A holds A`.
+                if path.len() == 1 {
+                    path.push(t);
+                }
+                let line = if start + 1 == stack.len() {
+                    line
+                } else {
+                    stack[start].2
+                };
+                return Some((path, line));
+            }
+            top.2 = line;
+            open.insert(t);
+            stack.push((t, 0, 0));
         }
-        path.pop();
     }
-    false
+    None
+}
+
+/// The longest chain of files whose `from` lines name the next.
+const MAX_IMPORT_CHAIN: usize = 64;
+
+/// The most numbers a record may hold once the records inside it are
+/// written out, and how deep records may sit inside records.
+const MAX_RECORD_NUMBERS: usize = 256;
+const MAX_RECORD_DEPTH: usize = 16;
+
+/// How many numbers `record` holds once written out, and how many levels
+/// of records it has (1 for none inside); fails past the limits. `depth` is
+/// how many records `record` sits inside (0 for the one being checked), so
+/// the recursion stops at the limit, and a record measured before is checked
+/// again at the depth it is now found at. Call only once no record holds
+/// itself.
+fn record_size<'a>(
+    fields_of: &HashMap<&'a str, Vec<Option<(&'a str, usize)>>>,
+    record: &'a str,
+    depth: usize,
+    sizes: &mut HashMap<&'a str, (usize, usize)>,
+) -> Result<(usize, usize), String> {
+    let too_deep = || {
+        format!(
+            "holds records nested more than {MAX_RECORD_DEPTH} deep; hold fewer records inside records"
+        )
+    };
+    if let Some(&(size, levels)) = sizes.get(record) {
+        if depth + levels - 1 > MAX_RECORD_DEPTH {
+            return Err(too_deep());
+        }
+        return Ok((size, levels));
+    }
+    if depth > MAX_RECORD_DEPTH {
+        return Err(too_deep());
+    }
+    let mut size = 0usize;
+    let mut levels = 1;
+    for field in fields_of.get(record).into_iter().flatten() {
+        size = size.saturating_add(match field {
+            // A record inside: its numbers, written out in place.
+            Some((t, _)) if fields_of.contains_key(t) => {
+                let (inner, inner_levels) = record_size(fields_of, t, depth + 1, sizes)?;
+                levels = levels.max(inner_levels + 1);
+                inner
+            }
+            // A number or a choice: one value.
+            _ => 1,
+        });
+    }
+    if size > MAX_RECORD_NUMBERS {
+        return Err(format!(
+            "holds more than {MAX_RECORD_NUMBERS} numbers once the records inside it are written out; hold fewer records inside records"
+        ));
+    }
+    sizes.insert(record, (size, levels));
+    Ok((size, levels))
 }
 
 /// The type of each input of each rule (`None` for a number), the choice
@@ -1329,7 +1448,38 @@ fn rewrite(
     signatures: &[Signature],
     places: u32,
 ) -> Result<String, String> {
-    check_calls(text, line, locals, types, signatures, places)?;
+    rewrite_nested(text, line, locals, types, signatures, places, 0)
+}
+
+/// [`rewrite`] for `text` inside `nesting` calls of rules that answer a
+/// record. Each such call recurses, and passing one to a rule writes its
+/// arguments once per field, so both depth and size are bounded here.
+fn rewrite_nested(
+    text: &str,
+    line: usize,
+    locals: &[(String, Local)],
+    types: &Types,
+    signatures: &[Signature],
+    places: u32,
+    nesting: usize,
+) -> Result<String, String> {
+    if text.len() > crate::simple::MAX_EXPRESSION_TEXT {
+        return Err(crate::simple::too_long(line));
+    }
+    if nesting > crate::ast::MAX_EXPR_DEPTH {
+        return Err(crate::simple::nested_too_deeply(line));
+    }
+    if nesting == 0 {
+        // An open `(` would leave the record-call rewrite below without
+        // its `)`; refuse it here as the plain path does.
+        if crate::simple::paren_depth(text, line)? != 0 {
+            return Err(format!("line {line}: a `(` is not closed; add `)`"));
+        }
+        // `check_calls` checks every call in `text`, nested ones included;
+        // the nested texts below are parts of this one, so checking them
+        // again would only repeat it (and cost the cube of the nesting).
+        check_calls(text, line, locals, types, signatures, places)?;
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -1459,7 +1609,8 @@ fn rewrite(
                     }
                 }
                 let inner: String = chars[i + 1..close].iter().collect();
-                let args = rewrite(&inner, line, locals, types, signatures, places)?;
+                let args =
+                    rewrite_nested(&inner, line, locals, types, signatures, places, nesting + 1)?;
                 i = close + 1;
                 if chars.get(i) == Some(&'.') {
                     let from = i + 1;
@@ -1509,6 +1660,11 @@ fn rewrite(
                 }
             }
         }
+    }
+    // A record passed to a rule is written once per field: each nested
+    // call multiplies the text, so check the size at every level.
+    if out.len() > crate::simple::MAX_EXPRESSION_TEXT {
+        return Err(crate::simple::too_long(line));
     }
     Ok(out)
 }
