@@ -11,9 +11,14 @@ members = [
     "crates/axiom-cli",
 ]
 
+# Full debug info costs CPU and disk on every build; line tables keep backtrace line numbers.
+[profile.dev]
+debug = "line-tables-only"
+
 # Synthesis and verification tests are CPU-bound; unoptimized builds make them slow and flaky.
 [profile.test]
 opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
