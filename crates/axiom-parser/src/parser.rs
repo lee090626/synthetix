@@ -7,6 +7,13 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token,
     current_position: Position,
+    /// How many `parse_expr` calls are open: each one is a native stack frame.
+    nesting: usize,
+    /// The tallest expression accepted; [`Parser::check_expression`] keeps
+    /// one level for the clause a line becomes (`result == ...`).
+    max_height: usize,
+    /// The height of the expression the last `parse_expr` returned.
+    height: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -16,6 +23,9 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             current_position,
+            nesting: 0,
+            height: 0,
+            max_height: MAX_EXPR_DEPTH,
         })
     }
 
@@ -28,6 +38,9 @@ impl<'a> Parser<'a> {
     /// Parses `text` as one whole expression.
     pub(crate) fn check_expression(text: &str) -> Result<(), String> {
         let mut parser = Parser::new(Lexer::new(text))?;
+        // The line becomes `result == ...` or similar: one level more. Fail
+        // here, where the error still names the user's line.
+        parser.max_height = MAX_EXPR_DEPTH - 1;
         parser.parse_expr(0)?;
         if parser.current != Token::Eof {
             return Err(parser.error(format!(
@@ -693,8 +706,10 @@ impl<'a> Parser<'a> {
     fn parse_call_args(&mut self) -> Result<Vec<SpecExpr>, String> {
         self.expect(Token::LParen)?;
         let mut args = Vec::new();
+        let mut height = 0;
         while self.current != Token::RParen && self.current != Token::Eof {
             args.push(self.parse_expr(0)?);
+            height = height.max(self.height);
             match self.current {
                 Token::Comma => {
                     self.advance()?;
@@ -712,6 +727,8 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
+        // The callers' node sits one above the highest argument.
+        self.height = height;
         Ok(args)
     }
 
@@ -755,11 +772,15 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::Assign)?;
         let initial = self.parse_expr(0)?;
+        let mut height = self.height;
         self.expect(Token::Invariant)?;
         let invariant = self.parse_expr(0)?;
+        height = height.max(self.height);
         self.expect(Token::LBrace)?;
         let body = self.parse_expr(0)?;
+        height = height.max(self.height);
         self.expect(Token::RBrace)?;
+        self.height = height + 1;
         Ok(SpecExpr::For {
             index,
             start,
@@ -771,15 +792,42 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Pratt parser for expressions.
+    /// Pratt parser for expressions. Fails once the expression, or the
+    /// parser's own recursion, passes [`MAX_EXPR_DEPTH`]: every later pass
+    /// walks the tree recursively, so a deeper one would overflow the stack.
     fn parse_expr(&mut self, min_bp: u8) -> Result<SpecExpr, String> {
+        // `x + (x + ...)` opens two calls per level (the `(` and the right
+        // side), so allow twice the height in open calls; parentheses alone
+        // add calls but no height, and are bounded here.
+        if self.nesting >= MAX_OPEN_EXPRESSIONS {
+            return Err(self.error(too_many_open()));
+        }
+        self.nesting += 1;
+        let result = self.parse_expr_nested(min_bp);
+        self.nesting -= 1;
+        result
+    }
+
+    /// Fails when an expression `height` nodes tall is too deep.
+    fn check_height(&self, height: usize) -> Result<(), String> {
+        if height > self.max_height {
+            return Err(self.error(too_deep()));
+        }
+        Ok(())
+    }
+
+    /// [`Parser::parse_expr`] without the recursion count; sets `self.height`.
+    fn parse_expr_nested(&mut self, min_bp: u8) -> Result<SpecExpr, String> {
         let prefix = self.current.clone();
         let prefix_position = self.current_position;
         self.advance()?;
+        // The tallest child of the prefix expression; leaves have none.
+        let mut below = 0;
         let mut lhs = match prefix {
             Token::Ident(id) => {
                 if self.current == Token::LParen {
                     let args = self.parse_call_args()?;
+                    below = self.height;
                     if id == "array_update" {
                         if args.len() != 3 {
                             return Err(self.error("array_update expects array, index, and value"));
@@ -799,6 +847,7 @@ impl<'a> Parser<'a> {
                         let field = self.expect_ident()?;
                         self.expect(Token::Colon)?;
                         let value = self.parse_expr(0)?;
+                        below = below.max(self.height);
                         fields.push((field, value));
                         match self.current {
                             Token::Comma => {
@@ -830,6 +879,7 @@ impl<'a> Parser<'a> {
                 let mut values = Vec::new();
                 while self.current != Token::RBracket && self.current != Token::Eof {
                     values.push(self.parse_expr(0)?);
+                    below = below.max(self.height);
                     match self.current {
                         Token::Comma => {
                             self.advance()?;
@@ -853,19 +903,28 @@ impl<'a> Parser<'a> {
                 let name = self.expect_ident()?;
                 self.expect(Token::Assign)?;
                 let value = self.parse_expr(0)?;
+                below = self.height;
                 self.expect(Token::In)?;
                 let body = self.parse_expr(0)?;
+                below = below.max(self.height);
                 SpecExpr::Let(name, Box::new(value), Box::new(body))
             }
-            Token::For => self.parse_for_expr()?,
+            Token::For => {
+                let expr = self.parse_for_expr()?;
+                below = self.height - 1;
+                expr
+            }
             Token::If => {
                 let condition = self.parse_expr(0)?;
+                below = self.height;
                 self.expect(Token::LBrace)?;
                 let then_branch = self.parse_expr(0)?;
+                below = below.max(self.height);
                 self.expect(Token::RBrace)?;
                 self.expect(Token::Else)?;
                 self.expect(Token::LBrace)?;
                 let else_branch = self.parse_expr(0)?;
+                below = below.max(self.height);
                 self.expect(Token::RBrace)?;
                 SpecExpr::If(
                     Box::new(condition),
@@ -874,7 +933,9 @@ impl<'a> Parser<'a> {
                 )
             }
             Token::LParen => {
+                // Parentheses add no node: the inner expression's height stands.
                 let inner = self.parse_expr(0)?;
+                below = self.height - 1;
                 self.expect(Token::RParen)?;
                 inner
             }
@@ -885,11 +946,17 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
+        let mut height = below + 1;
+        self.check_height(height)?;
 
+        // Each wrap below puts `lhs` one level deeper. A long `a + b + c ...`
+        // never recurses here, so the height check is what bounds it.
         loop {
             if self.current == Token::LBracket {
                 self.advance()?;
                 let index = self.parse_expr(0)?;
+                height = height.max(self.height) + 1;
+                self.check_height(height)?;
                 self.expect(Token::RBracket)?;
                 lhs = SpecExpr::Index(Box::new(lhs), Box::new(index));
                 continue;
@@ -897,6 +964,8 @@ impl<'a> Parser<'a> {
             if self.current == Token::Dot {
                 self.advance()?;
                 let field = self.expect_ident()?;
+                height += 1;
+                self.check_height(height)?;
                 lhs = SpecExpr::Field(Box::new(lhs), field);
                 continue;
             }
@@ -928,11 +997,37 @@ impl<'a> Parser<'a> {
 
             self.advance()?;
             let rhs = self.parse_expr(r_bp)?;
+            height = height.max(self.height) + 1;
+            self.check_height(height)?;
             lhs = SpecExpr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
 
+        self.height = height;
         Ok(lhs)
     }
+}
+
+/// Open `parse_expr` calls allowed: `x + (x + ...)` opens two per level of
+/// height (the `(` and the right side).
+pub(crate) const MAX_OPEN_EXPRESSIONS: usize = 2 * MAX_EXPR_DEPTH;
+
+/// The error for more than [`MAX_OPEN_EXPRESSIONS`] open at once.
+fn too_many_open() -> String {
+    format!(
+        "this expression has too many parts open at once (each `(` and each right side of an operator counts; more than {MAX_OPEN_EXPRESSIONS}); remove extra parentheses, or give parts a name"
+    )
+}
+
+/// The most `(` a line may have open at once. Below
+/// [`MAX_OPEN_EXPRESSIONS`] so the few calls the translation adds around a
+/// line (`result == (...)`) never reach the parser's own limit.
+pub(crate) const MAX_OPEN_PARENS: usize = 390;
+
+/// The error for an expression past [`MAX_EXPR_DEPTH`].
+pub(crate) fn too_deep() -> String {
+    format!(
+        "this expression is nested too deeply (more than {MAX_EXPR_DEPTH} levels; each `->` line of a rule adds one); give parts of it a name, or split it into smaller rules"
+    )
 }
 
 /// `transfers(s_1, .., s_nn, name_1, .., name_n)`: n*n amounts, then n names.

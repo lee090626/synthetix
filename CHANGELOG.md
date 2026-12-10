@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `axiom` no longer crashes or runs without end on very large expressions. Deeply nested parentheses, negative signs (`-(-(...))`) or record calls, a long `x + x + ...`, or a long chain of tall rules that each use the next overflowed the stack and aborted the process, including `axiom dev`. Named values that double at each line (`b = a + a`), nested `min`/`max`/`round`/`up`, record answers passed through nested calls, and rules that use the previous rule twice grew exponentially and ran for minutes while using gigabytes of memory. Each now fails within milliseconds with a message that names the line or rule. The limits are listed under "Size limits" in `docs/writing-specs.md`: 200 levels and 390 open parentheses per expression, 65536 bytes once names, `min`, `max`, `round`, `up`, negative numbers and records passed to rules are written out, 20000 parts and 200 levels once used rules are written out in place, a chain of at most 64 rules that each use the next, at most 256 numbers in a record once records inside it are written out and records nested at most 16 deep, and a chain of at most 64 files that each name the next in a `from` line. Types where each record holds the one before twice no longer take time and memory that double at each level, and a chain of 2,000 files no longer overflows the stack. Each `->` line of a rule counts as a level, so a rule with about 200 `->` lines is now refused too. Rules within these limits build as before; a single expression of more than 199 levels, which built before, is now refused.
+- In the old internal syntax (`AXIOM_LEGACY_SYNTAX=1`), a page whose components use one another several times no longer grows exponentially: a page may have at most 10000 parts once its components are written out, and at most 64 components may use one another in a chain.
+- Checking a project with many rules no longer copies every earlier rule's range for each rule, which took time that grew with the square of the number of rules. Record calls are type-checked once per line instead of once per nesting level.
+- In a file with `type` lines, a call left open (`q(p` with no `)`) no longer crashes `axiom`; it fails with "a `(` is not closed". Parentheses inside a text answer, such as `"a)"` or `"c\")"`, are no longer counted as open or closed. Looking up types and their values no longer scans every type, so a file with thousands of types checks in time that grows with its length.
+
 ## 6.1.1 - 2026-12-07
 
 A patch release that fixes how a call to a rule from another file is inlined in the old internal syntax, and removes repeated internal code. Rules in the current syntax build and verify the same way as in 6.1.0.

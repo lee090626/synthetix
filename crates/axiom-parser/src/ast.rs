@@ -16,6 +16,15 @@ pub enum Type {
 pub const MAX_VERIFIED_ARRAY_LEN: usize = 16;
 pub const MAX_VERIFIED_LOOP_ITERATIONS: u32 = 16;
 pub const MAX_VERIFIED_RECURSION_DEPTH: u32 = 16;
+/// The tallest expression tree a rule may have, counted after its calls to
+/// other rules are inlined. Parsing, checking, proving and every emitter walk
+/// expressions recursively; this keeps them inside the 2 MiB stack of the
+/// thread `axiom dev` checks files on.
+pub const MAX_EXPR_DEPTH: usize = 200;
+/// The most nodes one expression may have after its rule calls are inlined.
+/// Each call copies the called rule's body, so a rule calling the one before
+/// it twice doubles in size; this stops that before any proof starts.
+pub const MAX_EXPR_NODES: usize = 20_000;
 /// Bump when verified expression, type, or lowering semantics change.
 pub const VERIFIED_SEMANTICS_VERSION: &str = "v6.4-wide-words";
 

@@ -9,9 +9,31 @@ use std::sync::Arc;
 
 use axiom_ami::Expr;
 use axiom_parser::{
-    Component, Contract, Import, ImportCache, Module, Page, PageElement, RecordDef, Reducer, Span,
-    SpecExpr, Type,
+    Component, Contract, Import, ImportCache, MAX_EXPR_DEPTH, MAX_EXPR_NODES, Module, Page,
+    PageElement, RecordDef, Reducer, Span, SpecExpr, Type,
 };
+
+/// The longest chain of rules calling rules (`a` uses `b`, which uses `c`,
+/// ...). Ordering and inlining walk the chain recursively, so it bounds their
+/// stack; the expression limits bound what inlining builds.
+const MAX_CALL_CHAIN: usize = 64;
+
+/// The longest chain of files that import the next. Loading follows the
+/// chain recursively, so this bounds its stack.
+const MAX_IMPORT_CHAIN: usize = 64;
+
+fn import_chain_too_long(path: &Path) -> String {
+    format!(
+        "{}: more than {MAX_IMPORT_CHAIN} files import one another in a chain; shorten the chain",
+        path.display()
+    )
+}
+
+fn call_chain_too_long(name: &str) -> String {
+    format!(
+        "{name} is part of a chain of more than {MAX_CALL_CHAIN} rules that each use the next (a uses b, which uses c, ...); shorten the chain"
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectConfig {
@@ -467,6 +489,9 @@ fn visit_module(
             .join(" -> ");
         return Err(format!("circular import: {cycle}"));
     }
+    if visiting.len() >= MAX_IMPORT_CHAIN {
+        return Err(import_chain_too_long(&path));
+    }
 
     visiting.push(path.clone());
     let source = fs::read_to_string(&path)
@@ -532,8 +557,12 @@ fn file_fingerprint(
     let text = fs::read_to_string(path).ok();
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
+    // Past `MAX_IMPORT_CHAIN` files the load fails anyway (the chain is
+    // refused when the files are parsed), so stop following the chain there:
+    // a fingerprint is used only by a load that succeeds.
     if let Some(text) = &text
         && !visiting.iter().any(|item| item == path)
+        && visiting.len() < MAX_IMPORT_CHAIN
     {
         visiting.push(path.to_path_buf());
         for file in axiom_parser::from_files(text) {
@@ -573,6 +602,9 @@ fn visit_module_retained(
             .collect::<Vec<_>>()
             .join(" -> ");
         return Err(format!("circular import: {cycle}"));
+    }
+    if visiting.len() >= MAX_IMPORT_CHAIN {
+        return Err(import_chain_too_long(&path));
     }
 
     visiting.push(path.clone());
@@ -1007,7 +1039,9 @@ fn link_project_retained(
                 stats.contracts_relinked += 1;
                 let linked =
                     expand_contract(&key, &definitions, &scopes, &mut cache, &mut Vec::new())
-                        .map_err(|error| format!("{}: {error}", module.path.display()))?;
+                        .map_err(|error| format!("{}: {error}", module.path.display()))?
+                        .as_ref()
+                        .clone();
                 axiom_parser::validate_source(
                     &linked,
                     &String::from_utf8_lossy(&module.source_contents),
@@ -1084,16 +1118,27 @@ fn verification_order(
         definitions: &HashMap<ContractKey, Definition>,
         scopes: &HashMap<PathBuf, HashMap<String, ContractKey>>,
         visiting: &mut Vec<ContractKey>,
-        visited: &mut HashSet<ContractKey>,
+        visited: &mut HashMap<ContractKey, usize>,
         ordered: &mut Vec<ContractId>,
-    ) -> Result<(), String> {
-        if visited.contains(key) {
-            return Ok(());
+    ) -> Result<usize, String> {
+        // The length of the longest chain of calls starting at `key`.
+        if let Some(chain) = visited.get(key) {
+            return Ok(*chain);
         }
         let definition = definitions
             .get(key)
             .ok_or_else(|| format!("contract not found: {}", key.1))?;
+        // The open calls are a chain ending here: stop before the stack
+        // grows past the limit the finished chain is checked against below.
+        if visiting.len() >= MAX_CALL_CHAIN {
+            return Err(format!(
+                "{}: {}",
+                key.0.display(),
+                call_chain_too_long(&key.1)
+            ));
+        }
         visiting.push(key.clone());
+        let mut chain = 1;
         let mut dependencies = Vec::new();
         for (clauses, spans) in [
             (
@@ -1179,21 +1224,29 @@ fn verification_order(
                     callee.contract.decimals
                 ));
             }
-            visit(target, definitions, scopes, visiting, visited, ordered)?;
+            let below = visit(target, definitions, scopes, visiting, visited, ordered)?;
+            chain = chain.max(below + 1);
+        }
+        if chain > MAX_CALL_CHAIN {
+            return Err(format!(
+                "{}: {}",
+                key.0.display(),
+                call_chain_too_long(&key.1)
+            ));
         }
         visiting.pop();
-        visited.insert(key.clone());
+        visited.insert(key.clone(), chain);
         ordered.push(ContractId {
             source: key.0.clone(),
             name: key.1.clone(),
         });
-        Ok(())
+        Ok(chain)
     }
 
     let mut roots = definitions.keys().cloned().collect::<Vec<_>>();
     roots.sort();
     let mut visiting = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = HashMap::new();
     let mut ordered = Vec::with_capacity(roots.len());
     for key in roots {
         visit(
@@ -1229,14 +1282,19 @@ fn expand_contract(
     key: &ContractKey,
     definitions: &HashMap<ContractKey, Definition>,
     scopes: &HashMap<PathBuf, HashMap<String, ContractKey>>,
-    cache: &mut HashMap<ContractKey, Contract>,
+    cache: &mut HashMap<ContractKey, Arc<Contract>>,
     stack: &mut Vec<ContractKey>,
-) -> Result<Contract, String> {
+) -> Result<Arc<Contract>, String> {
+    // Shared, not copied: a rule used many times would otherwise be cloned
+    // in full for each use.
     if let Some(contract) = cache.get(key) {
-        return Ok(contract.clone());
+        return Ok(Arc::clone(contract));
     }
     if stack.contains(key) {
         return Err(format!("circular contract call: {}", key.1));
+    }
+    if stack.len() >= MAX_CALL_CHAIN {
+        return Err(call_chain_too_long(&key.1));
     }
     let Some(definition) = definitions.get(key) else {
         return Err(format!("contract not found: {}", key.1));
@@ -1245,6 +1303,28 @@ fn expand_contract(
         .get(&key.0)
         .ok_or_else(|| format!("missing module scope: {}", key.0.display()))?;
     stack.push(key.clone());
+    // Link the rules this one calls first, while this call's stack is still
+    // shallow. Otherwise each callee would be linked from deep inside this
+    // rule's tree walk, and a chain of tall rules would stack every walk.
+    let mut dependencies = Vec::new();
+    for clause in definition
+        .contract
+        .requires
+        .iter()
+        .chain(&definition.contract.ensures)
+        .chain(definition.contract.hints.iter().flat_map(|hint| &hint.args))
+    {
+        collect_contract_dependencies(clause, None, &mut dependencies);
+    }
+    for dependency in dependencies {
+        if let Some(target) = scope.get(&dependency.call_name)
+            && definitions
+                .get(target)
+                .is_some_and(|callee| callee.contract.kind != axiom_parser::DeclarationKind::Extern)
+        {
+            expand_contract(target, definitions, scopes, cache, stack)?;
+        }
+    }
     let mut linked = definition.contract.clone();
     linked.requires = linked
         .requires
@@ -1264,18 +1344,105 @@ fn expand_contract(
             .collect::<Result<_, _>>()?;
     }
     stack.pop();
-    cache.insert(key.clone(), linked.clone());
+    let linked = Arc::new(linked);
+    cache.insert(key.clone(), Arc::clone(&linked));
     Ok(linked)
 }
 
+/// Inlines every rule call in `expr`. Fails, before building it, when the
+/// result would pass [`MAX_EXPR_NODES`] or [`MAX_EXPR_DEPTH`].
 fn expand_expr(
     expr: &SpecExpr,
     scope: &HashMap<String, ContractKey>,
     definitions: &HashMap<ContractKey, Definition>,
     scopes: &HashMap<PathBuf, HashMap<String, ContractKey>>,
-    cache: &mut HashMap<ContractKey, Contract>,
+    cache: &mut HashMap<ContractKey, Arc<Contract>>,
     stack: &mut Vec<ContractKey>,
 ) -> Result<SpecExpr, String> {
+    expand_measured(expr, scope, definitions, scopes, cache, stack).map(|(expr, _)| expr)
+}
+
+/// Node count and height of an expression, and whether it holds an inlined
+/// rule call: the node limit is for what inlining builds, the height limit
+/// for every expression.
+#[derive(Clone, Copy)]
+struct Size {
+    nodes: usize,
+    height: usize,
+    inlined: bool,
+}
+
+impl Size {
+    /// Recursive: call only on a tree no taller than [`MAX_EXPR_DEPTH`].
+    fn of(expr: &SpecExpr) -> Size {
+        expr.children().fold(
+            Size {
+                nodes: 1,
+                height: 1,
+                inlined: false,
+            },
+            |size, child| {
+                let child = Size::of(child);
+                Size {
+                    nodes: size.nodes.saturating_add(child.nodes),
+                    height: size.height.max(child.height + 1),
+                    inlined: false,
+                }
+            },
+        )
+    }
+
+    fn check(self, name: &str) -> Result<Size, String> {
+        if (self.inlined && self.nodes > MAX_EXPR_NODES) || self.height > MAX_EXPR_DEPTH {
+            return Err(format!(
+                "{name} is too large once the rules it uses are written out in place (more than {MAX_EXPR_NODES} parts or {MAX_EXPR_DEPTH} levels); use each rule fewer times, or split the work into smaller rules"
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// How many times `name` appears as a name in `expr`, and the depth of the
+/// deepest one (the root is depth 1). Counts a name a `let` hides too, so it
+/// may be more than [`substitute`] replaces, never fewer.
+fn uses(expr: &SpecExpr, name: &str, depth: usize) -> (usize, usize) {
+    let own = matches!(expr, SpecExpr::Ident(ident) if ident == name);
+    expr.children().fold(
+        (usize::from(own), if own { depth } else { 0 }),
+        |(count, deepest), child| {
+            let (n, d) = uses(child, name, depth + 1);
+            (count.saturating_add(n), deepest.max(d))
+        },
+    )
+}
+
+/// The size of `body` with each parameter replaced by its argument: what
+/// [`substitute`] builds, which keeps the tree's shape and swaps leaves.
+fn inlined_size(body: &SpecExpr, params: &[String], args: &[(SpecExpr, Size)]) -> Size {
+    let mut size = Size::of(body);
+    size.inlined = true;
+    for (param, (_, arg)) in params.iter().zip(args) {
+        // A use at depth `d` becomes the argument's root: the argument's
+        // deepest node then sits at `d - 1 + arg.height`.
+        let (count, deepest) = uses(body, param, 1);
+        if count > 0 {
+            size.nodes = size
+                .nodes
+                .saturating_add(count.saturating_mul(arg.nodes - 1));
+            size.height = size.height.max(deepest - 1 + arg.height);
+        }
+    }
+    size
+}
+
+fn expand_measured(
+    expr: &SpecExpr,
+    scope: &HashMap<String, ContractKey>,
+    definitions: &HashMap<ContractKey, Definition>,
+    scopes: &HashMap<PathBuf, HashMap<String, ContractKey>>,
+    cache: &mut HashMap<ContractKey, Arc<Contract>>,
+    stack: &mut Vec<ContractKey>,
+) -> Result<(SpecExpr, Size), String> {
     match expr {
         SpecExpr::Call(name, args) => {
             let Some(target) = scope.get(name) else {
@@ -1296,22 +1463,58 @@ fn expand_expr(
                     args.len()
                 ));
             }
+            // Stop as soon as the arguments alone are too large, before
+            // building the rest of them.
+            let mut total = Size {
+                nodes: 1,
+                height: 1,
+                inlined: true,
+            };
             let args = args
                 .iter()
-                .map(|arg| expand_expr(arg, scope, definitions, scopes, cache, stack))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|arg| {
+                    let (arg, size) =
+                        expand_measured(arg, scope, definitions, scopes, cache, stack)?;
+                    total.nodes = total.nodes.saturating_add(size.nodes);
+                    total.check(name)?;
+                    Ok((arg, size))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             let callee = expand_contract(target, definitions, scopes, cache, stack)?;
             let body = result_body(&callee)?;
-            let substitutions = callee
+            let params = callee
                 .params
                 .iter()
                 .map(|param| param.name.clone())
-                .zip(args)
+                .collect::<Vec<_>>();
+            let size = inlined_size(body, &params, &args).check(name)?;
+            let substitutions = params
+                .into_iter()
+                .zip(args.into_iter().map(|(arg, _)| arg))
                 .collect::<HashMap<_, _>>();
-            Ok(substitute(body, &substitutions))
+            Ok((substitute(body, &substitutions), size))
         }
-        _ => expr
-            .try_map_children(|child| expand_expr(child, scope, definitions, scopes, cache, stack)),
+        _ => {
+            let mut size = Size {
+                nodes: 1,
+                height: 1,
+                inlined: false,
+            };
+            let owner = stack
+                .last()
+                .map_or("a rule", |key| key.1.as_str())
+                .to_string();
+            let expanded = expr.try_map_children(|child| {
+                let (child, child_size) =
+                    expand_measured(child, scope, definitions, scopes, cache, stack)?;
+                size.nodes = size.nodes.saturating_add(child_size.nodes);
+                size.height = size.height.max(child_size.height + 1);
+                size.inlined |= child_size.inlined;
+                size.check(&owner)?;
+                Ok::<_, String>(child)
+            })?;
+            Ok((expanded, size))
+        }
     }
 }
 
@@ -1473,18 +1676,32 @@ fn expand_components(
     components: &HashMap<String, Component>,
     source: &Path,
 ) -> Result<(), String> {
-    page.elements = expand_elements(&page.elements, components, &mut Vec::new(), source)?;
+    page.elements = expand_elements(&page.elements, components, &mut Vec::new(), source, &mut 0)?;
     Ok(())
 }
 
+/// The most elements a page may have once its components are written out.
+/// A component that uses another twice doubles at each level.
+const MAX_PAGE_ELEMENTS: usize = 10_000;
+
+/// Writes out each `use` of a component. `made` counts the elements written
+/// so far, so the work stops at [`MAX_PAGE_ELEMENTS`] instead of after it.
 fn expand_elements(
     elements: &[PageElement],
     components: &HashMap<String, Component>,
     stack: &mut Vec<String>,
     source: &Path,
+    made: &mut usize,
 ) -> Result<Vec<PageElement>, String> {
     let mut expanded = Vec::new();
     for element in elements {
+        *made += 1;
+        if *made > MAX_PAGE_ELEMENTS {
+            return Err(format!(
+                "{}: the page is too large once its components are written out (more than {MAX_PAGE_ELEMENTS} parts); use each component fewer times",
+                source.display()
+            ));
+        }
         match element {
             PageElement::Use { name } => {
                 if stack.contains(name) {
@@ -1492,6 +1709,12 @@ fn expand_elements(
                         "{}: circular component use: {}",
                         source.display(),
                         name
+                    ));
+                }
+                if stack.len() >= MAX_CALL_CHAIN {
+                    return Err(format!(
+                        "{}: more than {MAX_CALL_CHAIN} components use one another in a chain; shorten the chain",
+                        source.display()
                     ));
                 }
                 let component = components
@@ -1503,6 +1726,7 @@ fn expand_elements(
                     components,
                     stack,
                     source,
+                    made,
                 )?);
                 stack.pop();
             }
@@ -1513,7 +1737,7 @@ fn expand_elements(
             } => expanded.push(PageElement::List {
                 state: state.clone(),
                 item: item.clone(),
-                elements: expand_elements(elements, components, stack, source)?,
+                elements: expand_elements(elements, components, stack, source, made)?,
             }),
             other => expanded.push(other.clone()),
         }
