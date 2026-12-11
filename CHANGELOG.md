@@ -10,6 +10,10 @@
 - In a file with `type` lines, a call left open (`q(p` with no `)`) no longer crashes `axiom`; it fails with "a `(` is not closed". Parentheses inside a text answer, such as `"a)"` or `"c\")"`, are no longer counted as open or closed. Looking up types and their values no longer scans every type, so a file with thousands of types checks in time that grows with its length.
 - In a file with `type` lines, a rule that answers a record and whose name line has no `(`, such as `quote p) -> Bill`, no longer crashes `axiom`; it fails with "expected a name like `price(a, b)`", as other rules do.
 
+### Changed
+
+- Internal: error handling follows one pattern, written in `docs/error-handling.md` and checked by a test: errors are messages returned with `Err`, only the CLI's `main` prints them, and a panic names the assumption it guards.
+
 ## 6.1.1 - 2026-12-07
 
 A patch release that fixes how a call to a rule from another file is inlined in the old internal syntax, and removes repeated internal code. Rules in the current syntax build and verify the same way as in 6.1.0.
