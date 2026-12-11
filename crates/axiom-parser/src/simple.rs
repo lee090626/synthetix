@@ -927,7 +927,11 @@ fn page_line(
             ))
         }
         "show" if page.tables.iter().any(|(table, _)| table == rest) => {
-            let (_, columns) = page.tables.iter().find(|(table, _)| table == rest).unwrap();
+            let (_, columns) = page
+                .tables
+                .iter()
+                .find(|(table, _)| table == rest)
+                .expect("the match guard found the table");
             let shows: String = columns.iter().map(|c| format!(" show row.{c};")).collect();
             Ok(format!("    list {rest} as row {{{shows} }}"))
         }
