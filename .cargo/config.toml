@@ -1,3 +1,8 @@
+# Leave 4 of the 10 cores free so the machine stays usable during builds.
+# Override per run with `cargo build -j N` or CARGO_BUILD_JOBS.
+[build]
+jobs = 6
+
 [env]
 # Internal tests and legacy fixtures still use the old syntax.
 AXIOM_LEGACY_SYNTAX = "1"
