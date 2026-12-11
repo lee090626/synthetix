@@ -95,7 +95,7 @@ pub(crate) fn expand(source: &str) -> Result<Option<Expanded>, String> {
             lines[index + offset] = line;
         }
         appended += &start;
-        rules.push((format!("{}__step", rule.name), rule));
+        rules.push((step_name(&rule.name), rule));
         index = end;
     }
     if rules.is_empty() {
@@ -107,26 +107,46 @@ pub(crate) fn expand(source: &str) -> Result<Option<Expanded>, String> {
     }))
 }
 
-/// The start rule's source, the step rule's lines (same count as `block`)
-/// and the shape.
-fn split(block: &[String], first_line: usize) -> Result<(String, Vec<String>, RepeatRule), String> {
-    let head = strip_comment(&block[0]).trim().to_string();
-    let error = |line: usize, message: &str| format!("line {line}: {message}");
-    let (name, rest) = head.split_once('(').ok_or_else(|| {
-        error(
-            first_line,
-            "a rule with `repeat` starts with `name(inputs)`",
-        )
-    })?;
+/// The generated rule that gives the value before the first step.
+pub(crate) fn start_name(rule: &str) -> String {
+    format!("{rule}__start")
+}
+
+/// The generated rule that takes the value one step further.
+pub(crate) fn step_name(rule: &str) -> String {
+    format!("{rule}__step")
+}
+
+/// A rule's first line split into its name, its inputs and the text after
+/// `)`; `no_inputs` is the error when the line has no `(`.
+pub(crate) fn split_header<'a>(
+    line: &'a str,
+    first_line: usize,
+    no_inputs: &str,
+) -> Result<(String, Vec<String>, &'a str), String> {
+    let error = |message: &str| format!("line {first_line}: {message}");
+    let head = strip_comment(line).trim();
+    let (name, rest) = head.split_once('(').ok_or_else(|| error(no_inputs))?;
     let (params, suffix) = rest
         .split_once(')')
-        .ok_or_else(|| error(first_line, "close the inputs with `)`"))?;
-    let name = name.trim().to_string();
-    let params: Vec<String> = params
+        .ok_or_else(|| error("close the inputs with `)`"))?;
+    let params = params
         .split(',')
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .collect();
+    Ok((name.trim().to_string(), params, suffix))
+}
+
+/// The start rule's source, the step rule's lines (same count as `block`)
+/// and the shape.
+fn split(block: &[String], first_line: usize) -> Result<(String, Vec<String>, RepeatRule), String> {
+    let error = |line: usize, message: &str| format!("line {line}: {message}");
+    let (name, params, suffix) = split_header(
+        &block[0],
+        first_line,
+        "a rule with `repeat` starts with `name(inputs)`",
+    )?;
     if params.iter().any(|p| p.contains('[')) {
         return Err(error(first_line, "`repeat` does not work with lists yet"));
     }
@@ -225,7 +245,7 @@ fn split(block: &[String], first_line: usize) -> Result<(String, Vec<String>, Re
         .map(String::as_str)
         .chain(std::iter::once("value"))
         .collect();
-    step[0] = format!("{name}__step({}){suffix}", with_value.join(", "));
+    step[0] = format!("{}({}){suffix}", step_name(&name), with_value.join(", "));
     if let Some(first_need) = step
         .iter()
         .position(|l| l.trim_start().starts_with("need "))
@@ -241,7 +261,8 @@ fn split(block: &[String], first_line: usize) -> Result<(String, Vec<String>, Re
         .map(|p| format!("  promise {p}\n"))
         .collect();
     let start_rule = format!(
-        "\n{name}__start({}){suffix}\n{needs}  always -> {start}\n{kept}",
+        "\n{}({}){suffix}\n{needs}  always -> {start}\n{kept}",
+        start_name(&name),
         params.join(", ")
     );
     Ok((
@@ -249,7 +270,7 @@ fn split(block: &[String], first_line: usize) -> Result<(String, Vec<String>, Re
         step,
         RepeatRule {
             name: name.clone(),
-            start: format!("{name}__start"),
+            start: start_name(&name),
             count,
             max,
             counted: false,

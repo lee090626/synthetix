@@ -1429,12 +1429,7 @@ pub fn check_ranges(
     contract: &Contract,
     known: &[(String, i128, i128)],
 ) -> Result<(i128, i128), String> {
-    let limits = match (contract.return_type == Type::I32, contract.wide) {
-        (true, false) => (i128::from(i32::MIN), i128::from(i32::MAX)),
-        (false, false) => (0, i128::from(u32::MAX)),
-        (true, true) => (i128::from(i64::MIN), i128::from(i64::MAX)),
-        (false, true) => (0, i128::from(u64::MAX)),
-    };
+    let limits = crate::word_range(contract.return_type == Type::I32, contract.wide);
     let mut facts = Facts {
         limits,
         calls: known,

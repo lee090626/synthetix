@@ -468,6 +468,38 @@ fn parse_config(path: &Path) -> Result<ProjectConfig, String> {
     })
 }
 
+/// Puts `path` on the import chain and reads it, refusing a cycle or a chain
+/// longer than `MAX_IMPORT_CHAIN`.
+fn enter_import(path: &Path, visiting: &mut Vec<PathBuf>) -> Result<String, String> {
+    if visiting.iter().any(|item| item == path) {
+        let cycle = visiting
+            .iter()
+            .map(|item| item.as_path())
+            .chain(std::iter::once(path))
+            .map(|item| item.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(format!("circular import: {cycle}"));
+    }
+    if visiting.len() >= MAX_IMPORT_CHAIN {
+        return Err(import_chain_too_long(path));
+    }
+    visiting.push(path.to_path_buf());
+    fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+}
+
+/// A module file as the user wrote it: its syntax is checked, then parsed.
+fn parse_user_module(
+    path: &Path,
+    source: &str,
+    cache: &mut ImportCache<PathBuf>,
+    root: &Path,
+) -> Result<Module, String> {
+    axiom_parser::simple::check_user_syntax(source)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    parse_at(path, source, cache, root)
+}
+
 fn visit_module(
     path: &Path,
     modules: &mut Vec<ModuleInfo>,
@@ -480,25 +512,8 @@ fn visit_module(
     if modules.iter().any(|module| module.path == path) {
         return Ok(());
     }
-    if visiting.contains(&path) {
-        let cycle = visiting
-            .iter()
-            .chain(std::iter::once(&path))
-            .map(|item| item.display().to_string())
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        return Err(format!("circular import: {cycle}"));
-    }
-    if visiting.len() >= MAX_IMPORT_CHAIN {
-        return Err(import_chain_too_long(&path));
-    }
-
-    visiting.push(path.clone());
-    let source = fs::read_to_string(&path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    axiom_parser::simple::check_user_syntax(&source)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    let module = parse_at(&path, &source, cache, root)?;
+    let source = enter_import(&path, visiting)?;
+    let module = parse_user_module(&path, &source, cache, root)?;
     let source_contents = Arc::<[u8]>::from(source.as_bytes());
     let imports = module.imports.clone();
     for import in &imports {
@@ -594,22 +609,7 @@ fn visit_module_retained(
     if modules.iter().any(|module| module.path == path) {
         return Ok(());
     }
-    if visiting.contains(&path) {
-        let cycle = visiting
-            .iter()
-            .chain(std::iter::once(&path))
-            .map(|item| item.display().to_string())
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        return Err(format!("circular import: {cycle}"));
-    }
-    if visiting.len() >= MAX_IMPORT_CHAIN {
-        return Err(import_chain_too_long(&path));
-    }
-
-    visiting.push(path.clone());
-    let source = fs::read_to_string(&path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let source = enter_import(&path, visiting)?;
     let fingerprint = file_fingerprint(&path, &mut caches.fingerprints, &mut Vec::new());
     let cached = previous
         .and_then(|cache| cache.get(&path))
@@ -619,9 +619,7 @@ fn visit_module_retained(
         (cached.module.clone(), Arc::clone(&cached.source_contents))
     } else {
         stats.modules_parsed += 1;
-        axiom_parser::simple::check_user_syntax(&source)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let module = parse_at(&path, &source, &mut caches.imports, &caches.root)?;
+        let module = parse_user_module(&path, &source, &mut caches.imports, &caches.root)?;
         (module, Arc::<[u8]>::from(source.as_bytes()))
     };
     for import in &module.imports {
@@ -2013,6 +2011,24 @@ fn validate_decimals(
     Ok(())
 }
 
+/// The type of `field` in the record named `record`.
+fn record_field_type(
+    records: &HashMap<String, RecordDef>,
+    record: &str,
+    field: &str,
+    source: &Path,
+) -> Result<Type, String> {
+    let definition = records
+        .get(record)
+        .ok_or_else(|| format!("{}: unknown record: {record}", source.display()))?;
+    definition
+        .fields
+        .iter()
+        .find(|candidate| candidate.name == field)
+        .map(|candidate| candidate.ty.clone())
+        .ok_or_else(|| format!("{}: unknown field {record}.{field}", source.display()))
+}
+
 fn page_expr_type(
     expr: &SpecExpr,
     states: &HashMap<String, axiom_parser::Type>,
@@ -2090,22 +2106,7 @@ fn page_expr_type(
             else {
                 return Err(format!("{}: only records have fields", source.display()));
             };
-            let definition = records
-                .get(&record_name)
-                .ok_or_else(|| format!("{}: unknown record: {record_name}", source.display()))?;
-            definition
-                .fields
-                .iter()
-                .find(|candidate| candidate.name == *field)
-                .map(|candidate| candidate.ty.clone())
-                .ok_or_else(|| {
-                    format!(
-                        "{}: unknown field {}.{}",
-                        source.display(),
-                        record_name,
-                        field
-                    )
-                })
+            record_field_type(records, &record_name, field, source)
         }
         SpecExpr::Index(_, _) | SpecExpr::ArrayUpdate(_, _, _) => Err(format!(
             "{}: verified fixed arrays cannot be used in application expressions",
@@ -2144,7 +2145,7 @@ fn page_expr_type(
             match op {
                 axiom_parser::BinaryOp::Eq | axiom_parser::BinaryOp::Ne
                     if types_compatible(&lhs_type, &rhs_type)
-                        || page_numeric_type(lhs, &lhs_type, rhs, &rhs_type).is_some() =>
+                        || axiom_parser::numeric_type(lhs, &lhs_type, rhs, &rhs_type).is_some() =>
                 {
                     Ok(Type::Bool)
                 }
@@ -2163,7 +2164,8 @@ fn page_expr_type(
                 | axiom_parser::BinaryOp::BitAnd
                 | axiom_parser::BinaryOp::BitOr
                 | axiom_parser::BinaryOp::BitXor
-                    if let Some(ty) = page_numeric_type(lhs, &lhs_type, rhs, &rhs_type) =>
+                    if let Some(ty) =
+                        axiom_parser::numeric_type(lhs, &lhs_type, rhs, &rhs_type) =>
                 {
                     Ok(ty)
                 }
@@ -2171,7 +2173,7 @@ fn page_expr_type(
                 | axiom_parser::BinaryOp::Le
                 | axiom_parser::BinaryOp::Gt
                 | axiom_parser::BinaryOp::Ge
-                    if page_numeric_type(lhs, &lhs_type, rhs, &rhs_type).is_some() =>
+                    if axiom_parser::numeric_type(lhs, &lhs_type, rhs, &rhs_type).is_some() =>
                 {
                     Ok(Type::Bool)
                 }
@@ -2185,21 +2187,6 @@ fn page_expr_type(
             "{}: page expressions cannot call {name}; set a value with `x = {name}(...)` on a `when` line",
             source.display()
         )),
-    }
-}
-
-fn page_numeric_type(
-    lhs: &SpecExpr,
-    lhs_type: &Type,
-    rhs: &SpecExpr,
-    rhs_type: &Type,
-) -> Option<Type> {
-    match (lhs_type, rhs_type) {
-        (Type::U32, Type::U32) => Some(Type::U32),
-        (Type::I32, Type::I32) => Some(Type::I32),
-        (Type::I32, Type::U32) if axiom_parser::is_literal(rhs) => Some(Type::I32),
-        (Type::U32, Type::I32) if axiom_parser::is_literal(lhs) => Some(Type::I32),
-        _ => None,
     }
 }
 
@@ -2242,22 +2229,7 @@ fn path_type(
                 field
             ));
         };
-        let definition = records
-            .get(&record_name)
-            .ok_or_else(|| format!("{}: unknown record: {record_name}", source.display()))?;
-        current = definition
-            .fields
-            .iter()
-            .find(|candidate| candidate.name == field)
-            .map(|candidate| candidate.ty.clone())
-            .ok_or_else(|| {
-                format!(
-                    "{}: unknown field {}.{}",
-                    source.display(),
-                    record_name,
-                    field
-                )
-            })?;
+        current = record_field_type(records, &record_name, field, source)?;
     }
     Ok(current)
 }

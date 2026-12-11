@@ -284,11 +284,7 @@ pub fn validate(contract: &Contract) -> Result<(), String> {
         }
     }
 
-    let params: Vec<(String, Type)> = contract
-        .params
-        .iter()
-        .map(|param| (param.name.clone(), param.ty.clone()))
-        .collect();
+    let params = contract.named_params();
     for (index, expr) in contract.requires.iter().enumerate() {
         typed::check_clause(expr, &params, None, "requires")
             .map_err(|error| type_error(contract.requires_spans.get(index).copied(), error))?;
@@ -470,23 +466,46 @@ pub fn verified_abi_layout(params: &[Param]) -> Result<(Vec<usize>, usize), Stri
     let mut arity = 0usize;
     for param in params {
         offsets.push(arity);
-        let width = match &param.ty {
-            Type::U32 | Type::I32 | Type::Bool => 1,
-            Type::FixedArray(element, length)
-                if **element == Type::U32 && (1..=MAX_VERIFIED_ARRAY_LEN).contains(length) =>
-            {
-                *length
+        let supported = match &param.ty {
+            Type::U32 | Type::I32 | Type::Bool => true,
+            Type::FixedArray(element, length) => {
+                **element == Type::U32 && (1..=MAX_VERIFIED_ARRAY_LEN).contains(length)
             }
-            _ => return Err(format!("unsupported verified input type: {}", param.name)),
+            _ => false,
         };
+        if !supported {
+            return Err(format!("unsupported verified input type: {}", param.name));
+        }
         arity = arity
-            .checked_add(width)
+            .checked_add(param.ty.words())
             .ok_or_else(|| "verified ABI argument count overflow".to_string())?;
     }
     Ok((offsets, arity))
 }
 
-pub(crate) fn numeric_type(
+/// The values a word holds: signed or not, 32 or 64 bits (`with big numbers`).
+pub fn word_range(signed: bool, wide: bool) -> (i128, i128) {
+    match (signed, wide) {
+        (true, false) => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        (false, false) => (0, i128::from(u32::MAX)),
+        (true, true) => (i128::from(i64::MIN), i128::from(i64::MAX)),
+        (false, true) => (0, i128::from(u64::MAX)),
+    }
+}
+
+/// Each parameter's first ABI word and its width, in ABI order.
+pub fn verified_param_layout(params: &[Param]) -> Result<Vec<(usize, usize)>, String> {
+    let (offsets, _) = verified_abi_layout(params)?;
+    Ok(offsets
+        .into_iter()
+        .zip(params)
+        .map(|(offset, param)| (offset, param.ty.words()))
+        .collect())
+}
+
+/// The type of a numeric operation on two operands: both the same, or a bare
+/// literal taking the other side's signedness.
+pub fn numeric_type(
     lhs: &SpecExpr,
     lhs_type: &Type,
     rhs: &SpecExpr,

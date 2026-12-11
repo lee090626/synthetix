@@ -89,6 +89,16 @@ impl Trap {
 }
 
 impl Expr {
+    /// `lhs && rhs`, folding a constant 0 or 1 operand away.
+    pub fn conjoin(lhs: Expr, rhs: Expr) -> Expr {
+        match (lhs, rhs) {
+            (Expr::Const(0), _) | (_, Expr::Const(0)) => Expr::Const(0),
+            (Expr::Const(1), rhs) => rhs,
+            (lhs, Expr::Const(1)) => lhs,
+            (lhs, rhs) => Expr::And(Box::new(lhs), Box::new(rhs)),
+        }
+    }
+
     /// The two operands of a binary node (`Add` through `Or`); `None` for the rest.
     pub fn operands(&self) -> Option<(&Expr, &Expr)> {
         match self {

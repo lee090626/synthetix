@@ -12,6 +12,16 @@ pub enum Type {
     Unknown,
 }
 
+impl Type {
+    /// How many ABI words a value of this type takes: an array's length, else 1.
+    pub fn words(&self) -> usize {
+        match self {
+            Type::FixedArray(_, length) => *length,
+            _ => 1,
+        }
+    }
+}
+
 /// The largest fixed array accepted by the v6.1 proof core.
 pub const MAX_VERIFIED_ARRAY_LEN: usize = 16;
 pub const MAX_VERIFIED_LOOP_ITERATIONS: u32 = 16;
@@ -306,6 +316,14 @@ impl Contract {
             answer_choice: None,
             record_answer: None,
         }
+    }
+
+    /// Each parameter's name and type, in declaration order.
+    pub fn named_params(&self) -> Vec<(String, Type)> {
+        self.params
+            .iter()
+            .map(|param| (param.name.clone(), param.ty.clone()))
+            .collect()
     }
 
     /// The answer the first `result == e` (or `e == result`) ensures clause names.

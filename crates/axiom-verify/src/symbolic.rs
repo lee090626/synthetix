@@ -26,10 +26,7 @@ impl Inputs {
         let mut layout = Vec::with_capacity(params.len());
         let mut offset = 0;
         for (_, ty) in &params {
-            let width = match ty {
-                Type::FixedArray(_, length) => *length,
-                _ => 1,
-            };
+            let width = ty.words();
             layout.push((offset, width));
             offset += width;
         }
@@ -139,21 +136,19 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// Stores `value` in `slot`. Slots are allocated in stack order, so a slot is
-/// either in use already or is the next one.
-fn set<T>(slots: &mut Vec<T>, slot: usize, value: T) {
-    if slot < slots.len() {
-        slots[slot] = value;
-    } else {
-        slots.push(value);
-    }
-}
-
 fn certain<T>(value: T) -> Eval<T> {
     Eval {
         value,
         defined: ZBool::from_bool(true),
     }
+}
+
+/// An `if` is defined when its condition is, and then the branch it takes.
+fn branch_defined(condition: &Eval<ZBool>, then_defined: &ZBool, else_defined: &ZBool) -> ZBool {
+    and_all(&[
+        condition.defined.clone(),
+        condition.value.ite(then_defined, else_defined),
+    ])
 }
 
 fn and_all(facts: &[ZBool]) -> ZBool {
@@ -229,12 +224,7 @@ fn bool_eval(expr: &Bool, cx: &mut Cx<'_>) -> Result<Eval<ZBool>, String> {
             let else_branch = bool_eval(else_branch, cx)?;
             Eval {
                 value: condition.value.ite(&then_branch.value, &else_branch.value),
-                defined: and_all(&[
-                    condition.defined.clone(),
-                    condition
-                        .value
-                        .ite(&then_branch.defined, &else_branch.defined),
-                ]),
+                defined: branch_defined(&condition, &then_branch.defined, &else_branch.defined),
             }
         }
         Bool::Let(let_) => {
@@ -271,12 +261,7 @@ fn num_eval(expr: &Num, cx: &mut Cx<'_>) -> Result<Eval<BV>, String> {
             let else_branch = num_eval(else_branch, cx)?;
             Eval {
                 value: condition.value.ite(&then_branch.value, &else_branch.value),
-                defined: and_all(&[
-                    condition.defined.clone(),
-                    condition
-                        .value
-                        .ite(&then_branch.defined, &else_branch.defined),
-                ]),
+                defined: branch_defined(&condition, &then_branch.defined, &else_branch.defined),
             }
         }
         NumNode::Index(array, index) => {
@@ -363,12 +348,7 @@ fn arr_eval(expr: &Arr, cx: &mut Cx<'_>) -> Result<Eval<Vec<BV>>, String> {
                 .collect();
             Eval {
                 value: elements,
-                defined: and_all(&[
-                    condition.defined.clone(),
-                    condition
-                        .value
-                        .ite(&then_branch.defined, &else_branch.defined),
-                ]),
+                defined: branch_defined(&condition, &then_branch.defined, &else_branch.defined),
             }
         }
         Arr::Let(let_) => {
@@ -412,9 +392,9 @@ fn term_eval(term: &Term, cx: &mut Cx<'_>) -> Result<Eval<Val>, String> {
 
 fn bind(value: Val, slot: usize, cx: &mut Cx<'_>) {
     match value {
-        Val::Bool(value) => set(&mut cx.bools, slot, value),
-        Val::Num(value) => set(&mut cx.nums, slot, value),
-        Val::Arr(value) => set(&mut cx.arrs, slot, value),
+        Val::Bool(value) => crate::set_slot(&mut cx.bools, slot, value),
+        Val::Num(value) => crate::set_slot(&mut cx.nums, slot, value),
+        Val::Arr(value) => crate::set_slot(&mut cx.arrs, slot, value),
     }
 }
 

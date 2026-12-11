@@ -24,7 +24,7 @@
 //! the `repeat` loop, with the step's place as the counted input.
 
 use crate::ast::RepeatRule;
-use crate::repeat::rename;
+use crate::repeat::{rename, split_header, start_name, step_name};
 use crate::simple::strip_comment;
 
 fn is_word(c: char) -> bool {
@@ -93,19 +93,8 @@ pub(crate) fn split(
     first_line: usize,
 ) -> Result<(String, Vec<String>, RepeatRule), String> {
     let error = |line: usize, message: &str| format!("line {line}: {message}");
-    let head = strip_comment(&block[0]).trim().to_string();
-    let (name, rest) = head
-        .split_once('(')
-        .ok_or_else(|| error(first_line, "a rule starts with `name(inputs)`"))?;
-    let (params, suffix) = rest
-        .split_once(')')
-        .ok_or_else(|| error(first_line, "close the inputs with `)`"))?;
-    let name = name.trim().to_string();
-    let params: Vec<String> = params
-        .split(',')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
+    let (name, params, suffix) =
+        split_header(&block[0], first_line, "a rule starts with `name(inputs)`")?;
     if !suffix.trim().is_empty() {
         return Err(error(
             first_line,
@@ -296,7 +285,7 @@ pub(crate) fn split(
         .chain(std::iter::once("value".to_string()))
         .collect();
     let mut step = vec![String::new(); block.len()];
-    step[0] = format!("{name}__step({})", step_params.join(", "));
+    step[0] = format!("{}({})", step_name(&name), step_params.join(", "));
     let assumed: Vec<String> = promises
         .iter()
         .map(|p| {
@@ -339,7 +328,8 @@ pub(crate) fn split(
         .map(|p| format!("  promise {}\n", rename(p, measure, "0")))
         .collect();
     let start_rule = format!(
-        "\n{name}__start({})\n{start_needs}  always -> {}\n{start_promises}",
+        "\n{}({})\n{start_needs}  always -> {}\n{start_promises}",
+        start_name(&name),
         params.join(", "),
         rename(base.trim(), measure, "0"),
     );
@@ -348,7 +338,7 @@ pub(crate) fn split(
         step,
         RepeatRule {
             name: name.clone(),
-            start: format!("{name}__start"),
+            start: start_name(&name),
             count,
             max,
             counted: true,

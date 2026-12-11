@@ -547,11 +547,7 @@ fn compare_op(op: &typed::Cmp) -> BinaryOp {
 
 impl Ctx<'_> {
     fn params(&self) -> Vec<(String, Type)> {
-        self.contract
-            .params
-            .iter()
-            .map(|param| (param.name.clone(), param.ty.clone()))
-            .collect()
+        self.contract.named_params()
     }
 
     /// A checked `requires` or `ensures` clause, as a Lean proposition.

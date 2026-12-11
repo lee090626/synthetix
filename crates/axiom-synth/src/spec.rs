@@ -7,8 +7,8 @@
 
 use super::{ArrayValue, SpecError};
 use axiom_ami::Expr;
+use axiom_parser::Contract;
 use axiom_parser::typed::{self, Arith, Arr, Bool, Cmp, Loop, Num, NumNode, Term};
-use axiom_parser::{Contract, Type};
 
 /// `let` and loop slots per sort. A deeper nesting is refused.
 const SLOTS: usize = 16;
@@ -21,17 +21,9 @@ pub(crate) struct Clauses {
     layout: Vec<(usize, usize)>,
 }
 
-fn params_of(contract: &Contract) -> Vec<(String, Type)> {
-    contract
-        .params
-        .iter()
-        .map(|param| (param.name.clone(), param.ty.clone()))
-        .collect()
-}
-
 impl Clauses {
     pub(crate) fn new(contract: &Contract) -> Result<Clauses, String> {
-        let params = params_of(contract);
+        let params = contract.named_params();
         let requires = contract
             .requires
             .iter()
@@ -42,16 +34,7 @@ impl Clauses {
             .iter()
             .map(|clause| typed::clause(clause, &params, Some(&contract.return_type), "ensures"))
             .collect::<Result<Vec<_>, _>>()?;
-        let (offsets, _) = axiom_parser::verified_abi_layout(&contract.params)?;
-        let layout = contract
-            .params
-            .iter()
-            .zip(offsets)
-            .map(|(param, offset)| match &param.ty {
-                Type::FixedArray(_, length) => (offset, *length),
-                _ => (offset, 1),
-            })
-            .collect();
+        let layout = axiom_parser::verified_param_layout(&contract.params)?;
         Ok(Clauses {
             requires,
             ensures,
@@ -417,20 +400,9 @@ impl Lowering {
             }
             Bool::Compare { op, lhs, rhs } => {
                 let signed = lhs.signed || rhs.signed;
-                let lhs = Box::new(self.num_expr(lhs)?);
-                let rhs = Box::new(self.num_expr(rhs)?);
-                match (op, signed) {
-                    (Cmp::Eq, _) => Expr::Eq(lhs, rhs),
-                    (Cmp::Ne, _) => Expr::Ne(lhs, rhs),
-                    (Cmp::Lt, true) => Expr::SLt(lhs, rhs),
-                    (Cmp::Le, true) => Expr::SLe(lhs, rhs),
-                    (Cmp::Gt, true) => Expr::SGt(lhs, rhs),
-                    (Cmp::Ge, true) => Expr::SGe(lhs, rhs),
-                    (Cmp::Lt, false) => Expr::Lt(lhs, rhs),
-                    (Cmp::Le, false) => Expr::Le(lhs, rhs),
-                    (Cmp::Gt, false) => Expr::Gt(lhs, rhs),
-                    (Cmp::Ge, false) => Expr::Ge(lhs, rhs),
-                }
+                let lhs = self.num_expr(lhs)?;
+                let rhs = self.num_expr(rhs)?;
+                axiom_verify::compare_expr(op, signed, lhs, rhs)
             }
             Bool::BoolEq { negate, lhs, rhs } => {
                 let lhs = Box::new(self.bool_expr(lhs)?);
@@ -492,7 +464,7 @@ impl Lowering {
             NumNode::Index(array, index) => {
                 let (elements, array_defined) = self.arr_expr(array)?;
                 let index = self.num_expr(index)?;
-                let defined = and_expr(
+                let defined = Expr::conjoin(
                     array_defined,
                     Expr::Lt(
                         Box::new(index.clone()),
@@ -565,7 +537,7 @@ impl Lowering {
                         else_branch: Box::new(element),
                     })
                     .collect();
-                (updated, and_expr(array_defined, in_bounds))
+                (updated, Expr::conjoin(array_defined, in_bounds))
             }
             _ => return Err("expected a fixed verified array expression".to_string()),
         })
@@ -586,18 +558,9 @@ enum Lowered {
     Num(Expr),
 }
 
-fn and_expr(lhs: Expr, rhs: Expr) -> Expr {
-    match (lhs, rhs) {
-        (Expr::Const(0), _) | (_, Expr::Const(0)) => Expr::Const(0),
-        (Expr::Const(1), rhs) => rhs,
-        (lhs, Expr::Const(1)) => lhs,
-        (lhs, rhs) => Expr::And(Box::new(lhs), Box::new(rhs)),
-    }
-}
-
 /// The AMI for the conjunction of `requires` (`None` when there are none).
 pub(crate) fn lower_requires(contract: &Contract) -> Result<Option<Expr>, String> {
-    let params = params_of(contract);
+    let params = contract.named_params();
     contract
         .requires
         .iter()
@@ -614,17 +577,7 @@ pub(crate) fn lower_requires(contract: &Contract) -> Result<Option<Expr>, String
 }
 
 fn lowering(contract: &Contract) -> Lowering {
-    let (offsets, _) =
-        axiom_parser::verified_abi_layout(&contract.params).unwrap_or_else(|_| (Vec::new(), 0));
-    let layout = contract
-        .params
-        .iter()
-        .zip(offsets)
-        .map(|(param, offset)| match &param.ty {
-            Type::FixedArray(_, length) => (offset, *length),
-            _ => (offset, 1),
-        })
-        .collect();
+    let layout = axiom_parser::verified_param_layout(&contract.params).unwrap_or_default();
     Lowering {
         layout,
         bools: Vec::new(),
@@ -634,7 +587,7 @@ fn lowering(contract: &Contract) -> Lowering {
 
 /// The candidate the contract's `ensures result == e` names, lowered.
 pub(crate) fn candidate_from_contract(contract: &Contract) -> Result<Option<Expr>, String> {
-    let params = params_of(contract);
+    let params = contract.named_params();
     for clause in &contract.ensures {
         let term = typed::clause(clause, &params, Some(&contract.return_type), "ensures")?;
         let answer = match &term {

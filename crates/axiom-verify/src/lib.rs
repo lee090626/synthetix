@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 mod lower;
+pub use lower::compare_expr;
 mod symbolic;
 
 use axiom_ami::Expr;
@@ -37,6 +38,16 @@ pub(crate) fn literal(value: u64) -> Result<u64, String> {
 
 pub(crate) fn mask() -> u64 {
     u64::MAX >> (64 - bits())
+}
+
+/// Stores `value` in `slot`. Slots are allocated in stack order, so a slot is
+/// either in use already or is the next one.
+pub(crate) fn set_slot<T>(slots: &mut Vec<T>, slot: usize, value: T) {
+    if slot < slots.len() {
+        slots[slot] = value;
+    } else {
+        slots.push(value);
+    }
 }
 
 /// The most negative signed word (`i32::MIN` or `i64::MIN`), as bits.
@@ -393,11 +404,7 @@ pub fn implementation_to_ami(contract: &Contract) -> Result<Expr, String> {
         .implementation
         .as_ref()
         .ok_or_else(|| "fn declaration has no return expression".to_string())?;
-    let params = contract
-        .params
-        .iter()
-        .map(|param| (param.name.clone(), param.ty.clone()))
-        .collect::<Vec<_>>();
+    let params = contract.named_params();
     let term = axiom_parser::typed::elaborate_implementation(
         implementation,
         &params,
@@ -518,15 +525,7 @@ struct CallContext {
 
 /// The contract's inputs: its parameters, and `result` as the candidate's word.
 pub(crate) fn contract_inputs(contract: &Contract, args: &[BV], result: &BV) -> symbolic::Inputs {
-    symbolic::Inputs::new(
-        contract
-            .params
-            .iter()
-            .map(|param| (param.name.clone(), param.ty.clone()))
-            .collect(),
-        args.to_vec(),
-        result.clone(),
-    )
+    symbolic::Inputs::new(contract.named_params(), args.to_vec(), result.clone())
 }
 
 /// The contract's inputs, with the results of the calls made so far.
@@ -864,10 +863,7 @@ fn constrain_bool_parameters(solver: &Solver, contract: &Contract, args: &[BV]) 
             let one = args[offset].eq(BV::from_u64(1, bits()));
             solver.assert(Bool::or(&[&zero, &one]));
         }
-        offset += match param.ty {
-            Type::FixedArray(_, length) => length,
-            _ => 1,
-        };
+        offset += param.ty.words();
     }
 }
 
