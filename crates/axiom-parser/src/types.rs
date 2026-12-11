@@ -354,8 +354,12 @@ fn record_answer(
             format!("`{record}` holds a record (`{field}`); a rule cannot answer it yet"),
         ));
     }
-    let (name, rest) = head.split_once('(').unwrap();
-    let params = rest.split_once(')').unwrap().0;
+    let (name, rest) = head
+        .split_once('(')
+        .ok_or_else(|| error(first_line, "expected a name like `price(a, b)`"))?;
+    let (params, _) = rest
+        .split_once(')')
+        .ok_or_else(|| error(first_line, "expected `)` at the end of the name line"))?;
     let gap = if suffix.is_empty() { "" } else { " " };
 
     // Each field's line and the end of its lines.
@@ -2064,6 +2068,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("may go outside"), "{e}");
+    }
+
+    #[test]
+    fn a_record_answer_with_a_broken_name_line_is_an_error_not_a_crash() {
+        let types = "type Bill\n  goods\n  tax\n\n";
+        let body = "  goods:\n    always -> 1\n  tax:\n    always -> 2\n";
+        for (head, message) in [
+            ("quote p) -> Bill", "expected a name like `price(a, b)`"),
+            (") -> Bill", "expected a name like `price(a, b)`"),
+            ("q)x(y -> Bill", "expected `)` at the end of the name line"),
+        ] {
+            let e = err(&format!("{types}{head}\n{body}"));
+            assert!(e.contains(message), "{head}: {e}");
+        }
     }
 
     #[test]
