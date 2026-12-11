@@ -1364,6 +1364,8 @@ fn expr_json(expr: &SpecExpr) -> Result<String, String> {
     }
 }
 
+/// The operator names `runtime.js` `binary()` evaluates; a test keeps the two
+/// lists equal.
 fn binary_name(op: &BinaryOp) -> &'static str {
     match op {
         BinaryOp::AddWrap => "add",
@@ -1790,6 +1792,22 @@ mod tests {
 
     use axiom_parser::{Page, State, Type};
     use axiom_project::{LinkedContract, ProjectConfig};
+
+    #[test]
+    fn runtime_evaluates_every_operator_name() {
+        use BinaryOp::*;
+        let runtime = include_str!("runtime.js");
+        for op in [
+            AddWrap, SubWrap, SubChecked, MulWrap, Div, Rem, Shl, BitAnd, BitOr, BitXor, Eq, Ne,
+            Lt, Le, Gt, Ge, And, Or,
+        ] {
+            let name = binary_name(&op);
+            assert!(
+                runtime.contains(&format!("case '{name}':")),
+                "runtime.js binary() has no case for {name}"
+            );
+        }
+    }
 
     /// The start of a Node page test: `fs`, `vm`, and the page's WASM `bytes`.
     macro_rules! node_head {

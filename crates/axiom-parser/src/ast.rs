@@ -99,6 +99,22 @@ pub enum SpecExpr {
 }
 
 impl SpecExpr {
+    /// For `result == e` or `e == result`, the other side `e`: the answer this
+    /// clause names. The one place that decides which clauses state the answer.
+    pub fn result_equality(&self) -> Option<&SpecExpr> {
+        let SpecExpr::Binary(BinaryOp::Eq, left, right) = self else {
+            return None;
+        };
+        let is_result = |e: &SpecExpr| matches!(e, SpecExpr::Ident(name) if name == "result");
+        if is_result(left) {
+            Some(right)
+        } else if is_result(right) {
+            Some(left)
+        } else {
+            None
+        }
+    }
+
     /// Rebuilds this expression with `f` applied to each direct child, in source
     /// order (left to right; `For` visits initial, invariant, then body). Leaves
     /// are cloned. Stops at the first error.
@@ -257,6 +273,45 @@ pub struct Contract {
     /// Set on the first field rule of a rule that answers a record
     /// (`quote(a) -> Bill`): one rule per field, called together.
     pub record_answer: Option<RecordAnswer>,
+}
+
+impl Contract {
+    /// A declaration with only its signature; every clause list is empty and
+    /// every option is off. Callers fill in the rest with struct update syntax.
+    pub fn new(
+        kind: DeclarationKind,
+        exported: bool,
+        name: String,
+        params: Vec<Param>,
+        return_type: Type,
+    ) -> Self {
+        Contract {
+            kind,
+            exported,
+            name,
+            params,
+            return_type,
+            implementation: None,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            requires_spans: Vec::new(),
+            ensures_spans: Vec::new(),
+            decimals: 0,
+            labels: Vec::new(),
+            wide: false,
+            list: None,
+            hints: Vec::new(),
+            repeat: None,
+            choices: Vec::new(),
+            answer_choice: None,
+            record_answer: None,
+        }
+    }
+
+    /// The answer the first `result == e` (or `e == result`) ensures clause names.
+    pub fn result_value(&self) -> Option<&SpecExpr> {
+        self.ensures.iter().find_map(SpecExpr::result_equality)
+    }
 }
 
 /// A rule answering a record (`quote(price) -> Bill`): each field is the

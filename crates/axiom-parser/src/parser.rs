@@ -275,27 +275,13 @@ impl<'a> Parser<'a> {
         self.expect(Token::Fn)?;
         let (name, params, return_type) = self.parse_signature()?;
         self.expect(Token::Semi)?;
-        Ok(Contract {
-            kind: DeclarationKind::Extern,
+        Ok(Contract::new(
+            DeclarationKind::Extern,
             exported,
             name,
             params,
             return_type,
-            implementation: None,
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            requires_spans: Vec::new(),
-            ensures_spans: Vec::new(),
-            decimals: 0,
-            labels: Vec::new(),
-            wide: false,
-            list: None,
-            hints: Vec::new(),
-            repeat: None,
-            choices: Vec::new(),
-            answer_choice: None,
-            record_answer: None,
-        })
+        ))
     }
 
     fn parse_signature(&mut self) -> Result<(String, Vec<Param>, Type), String> {
@@ -402,25 +388,13 @@ impl<'a> Parser<'a> {
         self.expect(Token::RBrace)?;
 
         Ok(Contract {
-            kind,
-            exported,
-            name,
-            params,
-            return_type,
             implementation,
             requires,
             ensures,
             requires_spans,
             ensures_spans,
-            decimals: 0,
-            labels: Vec::new(),
-            wide: false,
-            list: None,
             hints,
-            repeat: None,
-            choices: Vec::new(),
-            answer_choice: None,
-            record_answer: None,
+            ..Contract::new(kind, exported, name, params, return_type)
         })
     }
 

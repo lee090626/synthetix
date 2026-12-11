@@ -39,6 +39,11 @@ pub(crate) fn mask() -> u64 {
     u64::MAX >> (64 - bits())
 }
 
+/// The most negative signed word (`i32::MIN` or `i64::MIN`), as bits.
+pub(crate) fn signed_min() -> u64 {
+    1 << (bits() - 1)
+}
+
 /// Sets the word width for one contract; restores the previous one on drop,
 /// so nested checks of other contracts keep their own width.
 pub(crate) struct Width(u32);
@@ -156,24 +161,22 @@ pub fn check_preconditions(contract: &Contract) -> Result<PreconditionResult, St
     }
 }
 
+/// The `if` chain a 32-bit contract's answer is written as, for the rule
+/// analyses below.
+fn rule_chain(contract: &Contract) -> Option<&axiom_parser::SpecExpr> {
+    if contract.wide {
+        // shortcut: the reference evaluator is 32-bit; no examples for 64-bit rules yet.
+        return None;
+    }
+    contract.result_value()
+}
+
 /// Finds rules in a `result == (if c1 { .. } else { if c2 { .. } else { .. } })`
 /// chain that no valid input can reach. Returns 1-based rule numbers; the
 /// final default is rule `n + 1`. Returns nothing when the chain uses calls or
 /// cannot be checked in isolation.
 pub fn unreachable_rules(contract: &Contract) -> Vec<usize> {
-    if contract.wide {
-        // shortcut: the reference evaluator is 32-bit; no examples for 64-bit rules yet.
-        return Vec::new();
-    }
-    use axiom_parser::{BinaryOp, SpecExpr};
-    let Some(chain) = contract.ensures.iter().find_map(|clause| match clause {
-        SpecExpr::Binary(BinaryOp::Eq, left, right)
-            if matches!(left.as_ref(), SpecExpr::Ident(name) if name == "result") =>
-        {
-            Some(right.as_ref())
-        }
-        _ => None,
-    }) else {
+    let Some(chain) = rule_chain(contract) else {
         return Vec::new();
     };
     let mut conditions = Vec::new();
@@ -191,7 +194,7 @@ pub fn unreachable_rules(contract: &Contract) -> Vec<usize> {
         probe.ensures.clear();
         for earlier in &conditions[..rule] {
             probe.requires.push(SpecExpr::Binary(
-                BinaryOp::Eq,
+                axiom_parser::BinaryOp::Eq,
                 Box::new(earlier.clone()),
                 Box::new(SpecExpr::Bool(false)),
             ));
@@ -213,19 +216,7 @@ pub fn unreachable_rules(contract: &Contract) -> Vec<usize> {
 /// deterministically from small values and the numbers in the rule (and their
 /// neighbours), so boundaries show up. Returns `(rule, inputs, answer)`.
 pub fn rule_examples(contract: &Contract) -> Vec<(usize, Vec<u32>, u32)> {
-    if contract.wide {
-        // shortcut: the reference evaluator is 32-bit; no examples for 64-bit rules yet.
-        return Vec::new();
-    }
-    use axiom_parser::{BinaryOp, SpecExpr};
-    let Some(chain) = contract.ensures.iter().find_map(|clause| match clause {
-        SpecExpr::Binary(BinaryOp::Eq, left, right)
-            if matches!(left.as_ref(), SpecExpr::Ident(name) if name == "result") =>
-        {
-            Some(right.as_ref())
-        }
-        _ => None,
-    }) else {
+    let Some(chain) = rule_chain(contract) else {
         return Vec::new();
     };
     let mut rules = Vec::new();
@@ -1017,7 +1008,7 @@ fn require_defined_when(
 /// `i32::MIN / -1` does not fit in i32 (and traps in WebAssembly).
 pub(crate) fn signed_overflow(dividend: &BV, divisor: &BV) -> Bool {
     Bool::and(&[
-        &dividend.eq(BV::from_u64(1 << (bits() - 1), bits())),
+        &dividend.eq(BV::from_u64(signed_min(), bits())),
         &divisor.eq(BV::from_u64(mask(), bits())),
     ])
 }
@@ -1186,25 +1177,14 @@ mod tests {
         );
 
         let invalid = Contract {
-            kind: axiom_parser::DeclarationKind::Contract,
-            exported: false,
-            name: "invalid".to_string(),
-            params: Vec::new(),
-            return_type: Type::Text,
-            implementation: None,
-            requires: Vec::new(),
             ensures: vec![SpecExpr::Bool(true)],
-            requires_spans: Vec::new(),
-            ensures_spans: Vec::new(),
-            decimals: 0,
-            labels: Vec::new(),
-            wide: false,
-            list: None,
-            hints: Vec::new(),
-            repeat: None,
-            choices: Vec::new(),
-            answer_choice: None,
-            record_answer: None,
+            ..Contract::new(
+                axiom_parser::DeclarationKind::Contract,
+                false,
+                "invalid".to_string(),
+                Vec::new(),
+                Type::Text,
+            )
         };
         assert!(matches!(
             check_contract(&invalid).unwrap(),
@@ -1832,6 +1812,31 @@ mod tests {
     }
 
     #[test]
+    fn signed_division_guard_follows_the_word_width() {
+        // No syntax gives a `fn` 64-bit words yet; set it the way `with big
+        // numbers` does, so the lowering is checked at both widths.
+        let mut divide =
+            parse("fn q(a: i32, b: i32) -> i32 { return a / b; ensures result == a / b; }")
+                .unwrap();
+        // 2^31 / (2^32 - 1) is i32::MIN / -1 only in 32-bit words.
+        let edge = [0x8000_0000, 0xffff_ffff];
+        assert!(
+            implementation_to_ami(&divide)
+                .unwrap()
+                .try_eval(&edge)
+                .is_err()
+        );
+        divide.wide = true;
+        let candidate = implementation_to_ami(&divide).unwrap();
+        assert_eq!(candidate.try_eval_bits(&edge.map(u64::from), 64), Ok(0));
+        let (min, minus_one) = (i64::MIN as u64, u64::MAX);
+        assert_eq!(
+            candidate.try_eval_bits(&[min, minus_one], 64),
+            Err("verified runtime guard failed".to_string())
+        );
+    }
+
+    #[test]
     fn finds_rules_that_never_apply() {
         let shadowed = parse("f(x)\n  x > 5 -> 1\n  x > 10 -> 2\n  else -> 0\n").unwrap();
         assert_eq!(unreachable_rules(&shadowed), vec![2]);
@@ -1839,6 +1844,17 @@ mod tests {
         assert_eq!(unreachable_rules(&covered), vec![2]);
         let fine = parse("h(x, m)\n  x > m -> m\n  else -> x\n").unwrap();
         assert!(unreachable_rules(&fine).is_empty());
+
+        // `(if ..) == result` names the same answer as `result == (if ..)`.
+        let mut flipped = shadowed.clone();
+        for clause in &mut flipped.ensures {
+            if let SpecExpr::Binary(axiom_parser::BinaryOp::Eq, left, right) = clause {
+                std::mem::swap(left, right);
+            }
+        }
+        assert_ne!(flipped.ensures, shadowed.ensures);
+        assert_eq!(unreachable_rules(&flipped), vec![2]);
+        assert_eq!(rule_examples(&flipped), rule_examples(&shadowed));
     }
 
     #[test]

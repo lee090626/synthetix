@@ -76,6 +76,9 @@ function binary(op, left, right) {
       if (right === 0) throw new Error('division by zero');
       return (left % right) >>> 0;
     case 'shl': return (left << (right & 31)) >>> 0;
+    case 'bit_and': return (left & right) >>> 0;
+    case 'bit_or': return (left | right) >>> 0;
+    case 'bit_xor': return (left ^ right) >>> 0;
     case 'eq': return left === right;
     case 'ne': return left !== right;
     case 'lt': return left < right;

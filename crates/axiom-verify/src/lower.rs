@@ -507,11 +507,11 @@ fn arith_lower(op: &Arith, signed: bool, lhs: Sc, rhs: Sc) -> Sc {
                 Expr::Select {
                     condition: Box::new(Expr::Eq(
                         Box::new(lhs.expr.clone()),
-                        Box::new(Expr::Const(0x8000_0000)),
+                        Box::new(Expr::Const(crate::signed_min())),
                     )),
                     then_branch: Box::new(Expr::Ne(
                         Box::new(rhs.expr.clone()),
-                        Box::new(Expr::Const(0xffff_ffff)),
+                        Box::new(Expr::Const(crate::mask())),
                     )),
                     else_branch: Box::new(Expr::Const(1)),
                 },

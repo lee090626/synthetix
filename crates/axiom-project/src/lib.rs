@@ -1521,13 +1521,9 @@ fn expand_measured(
 fn result_body(contract: &Contract) -> Result<&SpecExpr, String> {
     // Further ensures (`promise` lines) are proven for the callee itself and
     // follow from this body, so inlining only the body is exact.
-    let is_result = |e: &SpecExpr| {
-        matches!(e, SpecExpr::Binary(axiom_parser::BinaryOp::Eq, lhs, _)
-            if matches!(lhs.as_ref(), SpecExpr::Ident(name) if name == "result"))
-    };
     let first = match contract.ensures.as_slice() {
         [only] => only,
-        [first, ..] if is_result(first) => first,
+        [first, ..] if first.result_equality().is_some() => first,
         _ => {
             return Err(format!(
                 "contract {} must have exactly one ensures equality when called",
@@ -1535,19 +1531,16 @@ fn result_body(contract: &Contract) -> Result<&SpecExpr, String> {
             ));
         }
     };
-    let SpecExpr::Binary(axiom_parser::BinaryOp::Eq, lhs, rhs) = first else {
-        return Err(format!(
-            "contract {} must return a result equality when called",
-            contract.name
-        ));
-    };
-    if matches!(lhs.as_ref(), SpecExpr::Ident(name) if name == "result") {
-        Ok(rhs)
-    } else if matches!(rhs.as_ref(), SpecExpr::Ident(name) if name == "result") {
-        Ok(lhs)
-    } else {
+    if let Some(body) = first.result_equality() {
+        Ok(body)
+    } else if matches!(first, SpecExpr::Binary(axiom_parser::BinaryOp::Eq, _, _)) {
         Err(format!(
             "contract {} must compare result when called",
+            contract.name
+        ))
+    } else {
+        Err(format!(
+            "contract {} must return a result equality when called",
             contract.name
         ))
     }
