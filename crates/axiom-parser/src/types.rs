@@ -112,17 +112,17 @@ impl Types {
         out
     }
 
-    /// The type at `path` inside `record` (`None` for a number), or `Err`
-    /// when the record has no such field.
-    fn at(&self, record: &str, path: &str) -> Result<Option<String>, ()> {
+    /// The type at `path` inside `record` (`Some(None)` for a number), or
+    /// `None` when the record has no such field.
+    fn at(&self, record: &str, path: &str) -> Option<Option<String>> {
         let mut ty = Some(record.to_string());
         for field in path.split('.') {
             let Some(Def::Record(fields)) = ty.as_deref().and_then(|t| self.get(t)) else {
-                return Err(());
+                return None;
             };
-            ty = fields.iter().find(|(f, _)| f == field).ok_or(())?.1.clone();
+            ty = fields.iter().find(|(f, _)| f == field)?.1.clone();
         }
-        Ok(ty)
+        Some(ty)
     }
 
     /// The choice that has `value`, and its place.
@@ -141,10 +141,10 @@ fn split_values(text: &str) -> Vec<String> {
         match c {
             '"' => {
                 quoted = !quoted;
-                values.last_mut().unwrap().push(c);
+                values.last_mut().expect("starts with one value").push(c);
             }
             '|' if !quoted => values.push(String::new()),
-            _ => values.last_mut().unwrap().push(c),
+            _ => values.last_mut().expect("starts with one value").push(c),
         }
     }
     values.into_iter().map(|v| v.trim().to_string()).collect()
@@ -261,7 +261,12 @@ pub(crate) fn expand(source: &str) -> Result<Option<Expanded>, String> {
             let mut fields = Vec::new();
             for (k, (field, block)) in blocks.into_iter().enumerate() {
                 if let Some(choice) = answer_choice(&block, &types) {
-                    answers.push((rule_name(&block[0]), types.choice(&choice).unwrap()));
+                    answers.push((
+                        rule_name(&block[0]),
+                        types
+                            .choice(&choice)
+                            .expect("answer_choice names a choice type"),
+                    ));
                 }
                 let rule = rule_block(&block, index + 1, &types, &signatures)?;
                 for (param, choice) in rule.choices {
@@ -285,7 +290,12 @@ pub(crate) fn expand(source: &str) -> Result<Option<Expanded>, String> {
             continue;
         }
         if let Some(choice) = answer_choice(&lines[index..end], &types) {
-            answers.push((rule_name(head), types.choice(&choice).unwrap()));
+            answers.push((
+                rule_name(head),
+                types
+                    .choice(&choice)
+                    .expect("answer_choice names a choice type"),
+            ));
         }
         let rule = rule_block(&lines[index..end], index + 1, &types, &signatures)?;
         for (offset, line) in rule.lines.into_iter().enumerate() {
@@ -847,8 +857,10 @@ fn read_types(lines: &mut [String]) -> Result<Types, String> {
         if let Def::Record(fields) = def {
             for (_, ty) in fields.iter_mut() {
                 let Some(written) = ty.take() else { continue };
-                let (t, l) = written.rsplit_once('@').unwrap();
-                let l: usize = l.parse().unwrap();
+                let (t, l) = written
+                    .rsplit_once('@')
+                    .expect("field types are written as `type@line`");
+                let l: usize = l.parse().expect("the part after `@` is a line number");
                 if !declared.contains(t) {
                     return Err(error(l, format!("there is no type `{t}`")));
                 }
@@ -1206,7 +1218,10 @@ fn rule_block(
         match types.get(ty) {
             Some(Def::Choice(_)) => {
                 written.push(format!("{param}{list}"));
-                choices.push((param.to_string(), types.choice(ty).unwrap()));
+                choices.push((
+                    param.to_string(),
+                    types.choice(ty).expect("matched as a choice above"),
+                ));
                 locals.push((param.to_string(), Local::Choice(ty.to_string())));
             }
             Some(Def::Record(_)) => {
@@ -1215,7 +1230,12 @@ fn rule_block(
                     let input = format!("{param}__{}", field.replace('.', "__"));
                     written.push(format!("{input}{list}"));
                     if let Some(choice) = choice {
-                        choices.push((input.clone(), types.choice(choice).unwrap()));
+                        choices.push((
+                            input.clone(),
+                            types
+                                .choice(choice)
+                                .expect("record leaves name choice types"),
+                        ));
                     }
                     flat.push((field.clone(), input, choice.clone()));
                 }
@@ -1402,9 +1422,9 @@ fn match_arms(
                 format!("add a case per value of `{choice}` below `match`"),
             ));
         }
-        Some((_, None, _)) if missing.is_empty() => {
+        Some((offset, None, _)) if missing.is_empty() => {
             return Err(error(
-                line + 1 + cases.last().unwrap().0,
+                line + 1 + offset,
                 "every value already has a case; remove `else`",
             ));
         }
@@ -1533,11 +1553,11 @@ fn rewrite_nested(
                         ty.clone()
                     } else {
                         match types.at(ty, &path) {
-                            Ok(Some(t)) if matches!(types.get(&t), Some(Def::Record(_))) => t,
+                            Some(Some(t)) if matches!(types.get(&t), Some(Def::Record(_))) => t,
                             _ => break,
                         }
                     };
-                    if types.at(&inner, &field).is_err() {
+                    if types.at(&inner, &field).is_none() {
                         let Some(Def::Record(names)) = types.get(&inner) else {
                             break;
                         };
@@ -1575,7 +1595,7 @@ fn rewrite_nested(
                     let field = &fields
                         .iter()
                         .find(|(f, _, _)| path.is_empty() || f.starts_with(&format!("{path}.")))
-                        .unwrap()
+                        .expect("a record has at least one field")
                         .0;
                     return Err(error(
                         line,
@@ -1596,7 +1616,8 @@ fn rewrite_nested(
                 && record_rule(&word, types, signatures).is_some() =>
             {
                 // `quote(a).total` is `quote__total(a)`; `fee(quote(a))` passes each field.
-                let (record, fields) = record_rule(&word, types, signatures).unwrap();
+                let (record, fields) =
+                    record_rule(&word, types, signatures).expect("checked by the match guard");
                 let mut depth = 0;
                 let mut close = i;
                 for (k, c) in chars.iter().enumerate().skip(i) {
@@ -1711,7 +1732,7 @@ fn arg_type(arg: &str, locals: &[(String, Local)], types: &Types, signatures: &[
         }
         // `quote(a).size`: a field of the answer.
         if let Some((_, field)) = rest.rsplit_once(").")
-            && let Ok(ty) = types.at(answer, field.trim())
+            && let Some(ty) = types.at(answer, field.trim())
         {
             return match ty {
                 Some(t) if matches!(types.get(&t), Some(Def::Choice(_))) => Arg::Choice(t),
@@ -1721,7 +1742,7 @@ fn arg_type(arg: &str, locals: &[(String, Local)], types: &Types, signatures: &[
     }
     if let Some((record, path)) = arg.split_once('.')
         && let Some((_, Local::Record(ty, _))) = locals.iter().find(|(n, _)| n == record)
-        && let Ok(Some(inner)) = types.at(ty, path)
+        && let Some(Some(inner)) = types.at(ty, path)
     {
         return match types.get(&inner) {
             Some(Def::Record(_)) => Arg::Record(inner),
@@ -1777,7 +1798,7 @@ fn check_calls(
                 }
                 _ => {}
             }
-            args.last_mut().unwrap().push(c);
+            args.last_mut().expect("starts with one argument").push(c);
         }
         if args.len() == 1 && args[0].trim().is_empty() {
             args.clear();

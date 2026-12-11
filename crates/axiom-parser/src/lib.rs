@@ -180,7 +180,7 @@ pub(crate) fn parse_module_known(
                 }
             });
             if left.len() == before {
-                return Err(first_error.unwrap());
+                return Err(first_error.expect("every rule left failed its check"));
             }
         }
         return Ok((module, ranges));

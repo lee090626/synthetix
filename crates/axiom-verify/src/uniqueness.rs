@@ -66,20 +66,18 @@ pub fn analyze_result_uniqueness(
         .collect::<Result<Vec<_>, _>>()?;
     solver.assert(Bool::and(&requires_defined).not());
     match check(&solver, started, timeout_ms) {
-        Ok(SatResult::Sat) => {
+        Ok(true) => {
             return Err("requires clause has an unproven array bounds guard".into());
         }
-        Ok(SatResult::Unsat) => {}
-        Ok(SatResult::Unknown) => unreachable!(),
+        Ok(false) => {}
         Err(reason) => return Ok(ResultUniqueness::Unknown { reason }),
     }
     solver.reset();
     let requires = preconditions_to_bool(contract, &args, &first)?;
     solver.assert(&requires);
     match check(&solver, started, timeout_ms) {
-        Ok(SatResult::Unsat) => return Ok(ResultUniqueness::EmptyDomain),
-        Ok(SatResult::Sat) => {}
-        Ok(SatResult::Unknown) => unreachable!(),
+        Ok(false) => return Ok(ResultUniqueness::EmptyDomain),
+        Ok(true) => {}
         Err(reason) => return Ok(ResultUniqueness::Unknown { reason }),
     }
     let mut ensures_defined = Vec::new();
@@ -95,11 +93,10 @@ pub fn analyze_result_uniqueness(
     solver.push();
     solver.assert(Bool::and(&ensures_defined).not());
     match check(&solver, started, timeout_ms) {
-        Ok(SatResult::Sat) => {
+        Ok(true) => {
             return Err("ensures clause has an unproven array bounds guard".into());
         }
-        Ok(SatResult::Unsat) => {}
-        Ok(SatResult::Unknown) => unreachable!(),
+        Ok(false) => {}
         Err(reason) => return Ok(ResultUniqueness::Unknown { reason }),
     }
     solver.pop(1);
@@ -107,8 +104,8 @@ pub fn analyze_result_uniqueness(
     solver.assert(ensures_to_bool(contract, &args, &second)?);
     solver.assert(first.ne(&second));
     match check(&solver, started, timeout_ms) {
-        Ok(SatResult::Unsat) => Ok(ResultUniqueness::AtMostOne),
-        Ok(SatResult::Sat) => {
+        Ok(false) => Ok(ResultUniqueness::AtMostOne),
+        Ok(true) => {
             let values = model_inputs(&solver, &[first, second])?;
             Ok(ResultUniqueness::NonUnique {
                 inputs: model_inputs(&solver, &args)?,
@@ -116,12 +113,12 @@ pub fn analyze_result_uniqueness(
                 second: values[1],
             })
         }
-        Ok(SatResult::Unknown) => unreachable!(),
         Err(reason) => Ok(ResultUniqueness::Unknown { reason }),
     }
 }
 
-fn check(solver: &Solver, started: Instant, timeout_ms: u32) -> Result<SatResult, String> {
+/// Whether the solver's assertions are satisfiable, or why Z3 cannot tell.
+fn check(solver: &Solver, started: Instant, timeout_ms: u32) -> Result<bool, String> {
     let remaining = Duration::from_millis(u64::from(timeout_ms)).checked_sub(started.elapsed());
     let Some(remaining) = remaining.filter(|value| !value.is_zero()) else {
         return Err("result analysis time budget exhausted".into());
@@ -130,10 +127,11 @@ fn check(solver: &Solver, started: Instant, timeout_ms: u32) -> Result<SatResult
     params.set_u32("timeout", remaining.as_millis().max(1) as u32);
     solver.set_params(&params);
     match solver.check() {
+        SatResult::Sat => Ok(true),
+        SatResult::Unsat => Ok(false),
         SatResult::Unknown => Err(solver
             .get_reason_unknown()
             .unwrap_or_else(|| "solver unknown".into())),
-        result => Ok(result),
     }
 }
 

@@ -266,7 +266,8 @@ impl<'a> Lexer<'a> {
                 num_str.push(c);
                 while let Some(&next_c) = self.chars.peek() {
                     if next_c.is_ascii_digit() {
-                        num_str.push(self.take_char().unwrap());
+                        num_str.push(next_c);
+                        self.take_char();
                     } else {
                         break;
                     }
@@ -305,7 +306,8 @@ impl<'a> Lexer<'a> {
                 ident.push(c);
                 while let Some(&next_c) = self.chars.peek() {
                     if next_c.is_alphanumeric() || next_c == '_' {
-                        ident.push(self.take_char().unwrap());
+                        ident.push(next_c);
+                        self.take_char();
                     } else {
                         break;
                     }
