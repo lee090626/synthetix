@@ -4,38 +4,20 @@
 
 use std::{fs, path::PathBuf, process::Command};
 
-const RUNTIME: &str = r#"
+mod support;
+
+/// The Node script: the built page in [`support::PAGE_DOM`], then the checks.
+fn runtime() -> String {
+    [
+        r#"
 const fs = require('node:fs');
 const vm = require('node:vm');
 const dist = process.env.AXIOM_TEST_DIST;
 const bytes = fs.readFileSync(`${dist}/app.wasm`);
-class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.checked = false; this.hidden = true; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-  dispatch(name) { this.listeners[name]?.({ target: this }); }
-  click() { this.dispatch('click'); }
-}
-const root = new Element('main');
-const error = new Element('div');
-const storage = new Map();
-global.window = {};
-global.location = { reload() {} };
-global.localStorage = {
-  getItem(key) { return storage.get(key) ?? null; },
-  setItem(key, value) { storage.set(key, String(value)); },
-};
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-let copied = '';
+"#,
+        support::PAGE_DOM,
+        r#"let copied = '';
 Object.defineProperty(global, 'navigator', { value: { clipboard: { writeText(text) { copied = text; } } }, configurable: true });
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
 vm.runInThisContext(fs.readFileSync(`${dist}/app.config.js`, 'utf8'));
 vm.runInThisContext(fs.readFileSync(`${dist}/app.js`, 'utf8'));
 const inputs = () => root.children.filter((node) => node.tagName === 'input');
@@ -89,7 +71,10 @@ function type(values) {
   lines.push(`${outputs()[0]}:${texts().join('|')}:${table().length}`);
   process.stdout.write(lines.join('\n'));
 })().catch((failure) => { console.error(failure); process.exitCode = 1; });
-"#;
+"#,
+    ]
+    .concat()
+}
 
 #[test]
 fn group_settle_example_settles_a_gathering() {
@@ -116,7 +101,8 @@ fn group_settle_example_settles_a_gathering() {
         String::from_utf8_lossy(&build.stderr)
     );
     let run = Command::new("node")
-        .args(["-e", RUNTIME])
+        .arg("-e")
+        .arg(runtime())
         .env("AXIOM_TEST_DIST", dir.join("dist"))
         .output()
         .unwrap();

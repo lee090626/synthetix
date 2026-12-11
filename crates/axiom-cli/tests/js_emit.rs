@@ -8,7 +8,7 @@ use std::{
 };
 
 mod support;
-use support::first_product_fixture as fixture;
+use support::{first_product_fixture as fixture, run_lines};
 
 const MAX: u64 = 1_000_000;
 
@@ -45,17 +45,7 @@ fn run_node(js: &Path, name: &str, rows: &[Vec<u64>]) -> Vec<String> {
         js.display(),
         serde_json::to_string(rows).unwrap()
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(String::from)
-        .collect()
+    run_lines("node", &["-e", &script], js.parent().unwrap(), "")
 }
 
 fn scratch(name: &str) -> PathBuf {

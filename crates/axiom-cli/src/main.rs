@@ -52,6 +52,8 @@ mod js;
 mod lean;
 mod py;
 mod rs;
+#[cfg(test)]
+mod test_rng;
 mod web;
 
 const USAGE: &str = "\

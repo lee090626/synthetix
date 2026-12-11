@@ -17,24 +17,7 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 use std::{fs, path::PathBuf};
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    fn pick(&mut self, items: &[&'static str]) -> &'static str {
-        items[self.below(items.len())]
-    }
-}
+use crate::test_rng::{Rng, fuzz_budget};
 
 /// Host fragments: valid forms, near misses, and separators an attacker would try.
 const HOST_PARTS: &[&str] = &[
@@ -93,14 +76,6 @@ const PATH_PARTS: &[&str] = &[
     "a\\..",
     "~",
 ];
-
-fn budget() -> Duration {
-    let seconds = std::env::var("SYNTHETIX_FUZZ_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(60);
-    Duration::from_secs(seconds)
-}
 
 /// The spec for a Host value that has already been trimmed.
 fn spec_host_is_local(host: &str) -> bool {
@@ -177,7 +152,7 @@ fn fuzz_dev_server_request_checks() {
         }
     });
 
-    let deadline = Instant::now() + budget();
+    let deadline = Instant::now() + fuzz_budget();
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     let (mut direct, mut http) = (0u64, 0u64);
     while Instant::now() < deadline {

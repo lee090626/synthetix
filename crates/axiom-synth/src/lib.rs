@@ -2270,6 +2270,12 @@ mod tests {
             ),
         ];
 
+        assert_backends_agree(cases);
+    }
+
+    /// Each candidate is proven against its contract, and on every input the
+    /// AMI evaluator, the WASM module and the reference evaluator agree.
+    fn assert_backends_agree(cases: Vec<(&str, Expr, Vec<Vec<u32>>)>) {
         for (source, candidate, inputs) in cases {
             let contract = parse(source).unwrap();
             assert_eq!(
@@ -2336,32 +2342,6 @@ mod tests {
             ),
         ];
 
-        for (source, candidate, inputs) in cases {
-            let contract = parse(source).unwrap();
-            assert_eq!(
-                axiom_verify::verify(&contract, &candidate).unwrap(),
-                ProofResult::Verified,
-                "Z3 rejected {source}"
-            );
-            let module = axiom_wasm::emit(&candidate, contract.params.len() as u32).unwrap();
-
-            for args in inputs {
-                let reference = axiom_verify::reference::eval_ami(&candidate, &args).unwrap();
-                assert_eq!(
-                    candidate.eval(&args),
-                    reference,
-                    "AMI mismatch for {source}"
-                );
-                assert_eq!(
-                    axiom_wasm::run_with_args(&module, &args).unwrap(),
-                    reference,
-                    "WASM mismatch for {source}"
-                );
-                assert!(
-                    axiom_verify::reference::contract_holds(&contract, &candidate, &args).unwrap(),
-                    "reference contract mismatch for {source}"
-                );
-            }
-        }
+        assert_backends_agree(cases);
     }
 }

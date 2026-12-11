@@ -14,24 +14,7 @@
 use super::*;
 use std::time::{Duration as StdDuration, Instant};
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    fn byte(&mut self) -> u8 {
-        self.next() as u8
-    }
-}
+use crate::test_rng::{Rng, fuzz_budget};
 
 #[derive(Clone)]
 struct Inputs {
@@ -163,11 +146,7 @@ fn near_misses(key: &str, rng: &mut Rng) -> Vec<String> {
 #[test]
 #[ignore = "fuzzing: run with --ignored; SYNTHETIX_FUZZ_SECS sets the budget"]
 fn fuzz_build_cache() {
-    let seconds: u64 = std::env::var("SYNTHETIX_FUZZ_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(60);
-    let deadline = Instant::now() + StdDuration::from_secs(seconds);
+    let deadline = Instant::now() + fuzz_budget();
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
     let dir = std::env::temp_dir().join(format!("synthetix-fuzz-cache-{}", std::process::id()));
     let (mut keys, mut changes, mut markers) = (0u64, 0u64, 0u64);

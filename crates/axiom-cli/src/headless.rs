@@ -206,13 +206,7 @@ mod adversarial;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn xorshift(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
+    use crate::test_rng::xorshift;
 
     /// One to three non-empty sources and a non-empty config, all random.
     fn random_inputs(state: &mut u64) -> (Vec<(PathBuf, Vec<u8>)>, Vec<u8>) {

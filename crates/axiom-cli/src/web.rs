@@ -1780,6 +1780,7 @@ mod adversarial;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::xorshift;
 
     use axiom_parser::{Page, State, Type};
     use axiom_project::{LinkedContract, ProjectConfig};
@@ -1814,23 +1815,6 @@ const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
     /// Browser globals for a page test, after its `Element`, `root` and
     /// `error`: no storage, no polling, and `./app.wasm` served from `bytes`.
     /// A test that needs storage sets `localStorage` again after these.
-    macro_rules! page_globals {
-        () => {
-            r#"global.window = {};
-global.location = { reload() {} };
-global.localStorage = { getItem() { return null; }, setItem() {} };
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
-"#
-        };
-    }
-
     #[test]
     fn a_source_outside_the_root_is_labelled_from_the_root() {
         assert_eq!(
@@ -2408,13 +2392,6 @@ global.fetch = async (url) => url === './app.wasm'
         server.join().unwrap();
     }
 
-    fn xorshift(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
-
     /// Property: a Host value names this machine when its name part, compared
     /// without case, is `localhost`, `127.0.0.1` or `::1`. The port does not
     /// change that. A longer name that starts with a local name, or another
@@ -2883,16 +2860,7 @@ global.fetch = async (url) => url === './app.wasm'
         .unwrap();
         let script = concat!(
             node_head!(),
-            r#"
-class Element {
-  constructor() { this.children = []; this.dataset = {}; this.hidden = true; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-}
-const root = new Element();
-const error = new Element();
-"#,
-            page_globals!(),
+            include_str!("../tests/support/page_dom.js"),
             r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_CONFIG, 'utf8'));
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
@@ -3367,19 +3335,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 
         let script = concat!(
             node_head!(),
-            r#"
-class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.checked = false; this.hidden = true; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-  dispatch(name) { this.listeners[name]?.({ target: this }); }
-  click() { this.listeners.click?.(); }
-}
-const root = new Element('main');
-const error = new Element('div');
-"#,
-            page_globals!(),
+            include_str!("../tests/support/page_dom.js"),
             r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
@@ -3465,18 +3421,8 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
             node_head!(),
             r#"
 const storage = new Map();
-class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.checked = false; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-  dispatch(name) { this.listeners[name]?.({ target: this }); }
-  click() { this.listeners.click?.(); }
-}
-const root = new Element('main');
-const error = new Element('div');
 "#,
-            page_globals!(),
+            include_str!("../tests/support/page_dom.js"),
             r#"
 global.localStorage = {
   getItem(key) { return storage.get(key) ?? null; },
@@ -3766,17 +3712,7 @@ async function launch(storage, migration = null) {
 
         let script = concat!(
             node_head!(),
-            r#"
-class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = true; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-}
-const root = new Element('main');
-const error = new Element('div');
-"#,
-            page_globals!(),
+            include_str!("../tests/support/page_dom.js"),
             r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 const sleep = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -3908,16 +3844,8 @@ const findButton = (node, label) => {
             node_head!(),
             r#"
 const wasmExports = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
-class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = true; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-}
-const root = new Element('main');
-const error = new Element('div');
 "#,
-            page_globals!(),
+            include_str!("../tests/support/page_dom.js"),
             r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
@@ -4123,18 +4051,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 
         let script = concat!(
             node_head!(),
-            r#"
-class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-  click() { this.listeners.click?.(); }
-}
-const root = new Element('main');
-const error = new Element('div');
-"#,
-            page_globals!(),
+            include_str!("../tests/support/page_dom.js"),
             r#"
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
