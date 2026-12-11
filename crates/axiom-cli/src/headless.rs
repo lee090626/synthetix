@@ -10,6 +10,7 @@
 //! run starts from the declared values.
 
 use std::{
+    collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
@@ -187,7 +188,7 @@ fn hash_build_inputs(
     config: &[u8],
     legacy: Option<&str>,
 ) -> String {
-    let mut hasher = axiom_ami::Fnv1a::default();
+    let mut hasher = DefaultHasher::new();
     exe_len.hash(&mut hasher);
     exe_modified.hash(&mut hasher);
     axiom_parser::VERIFIED_SEMANTICS_VERSION.hash(&mut hasher);

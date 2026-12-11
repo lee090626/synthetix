@@ -192,7 +192,8 @@ pub fn first_product_fixture(name: &str) -> PathBuf {
         .join(format!("{name}.ax"))
 }
 
-/// 300 `use settle for 4` cases from the AMI evaluator: four balances that
+/// 300 `use settle for 4` cases from the reference evaluator (independent of
+/// the one the emitters share): four balances that
 /// add up to 0, and the 16 transfers `settle_4_i_j` gives, in `(i, j)` order.
 pub fn settle_cases() -> Vec<(Vec<i32>, Vec<i32>)> {
     let module = axiom_parser::parse_module("use settle for 4\n").unwrap();
@@ -204,7 +205,7 @@ pub fn settle_cases() -> Vec<(Vec<i32>, Vec<i32>)> {
                 .collect();
             // `settle` needs balances that add up to 0.
             owe.push(-owe.iter().sum::<i32>());
-            let args: Vec<u64> = owe.iter().map(|v| u64::from(*v as u32)).collect();
+            let args: Vec<u32> = owe.iter().map(|v| *v as u32).collect();
             let sends = (1..=4)
                 .flat_map(|i| (1..=4).map(move |j| (i, j)))
                 .map(|(i, j)| {
@@ -213,11 +214,8 @@ pub fn settle_cases() -> Vec<(Vec<i32>, Vec<i32>)> {
                         .iter()
                         .find(|c| c.name == format!("settle_4_{i}_{j}"))
                         .unwrap();
-                    let value = axiom_verify::implementation_to_ami(contract)
-                        .unwrap()
-                        .try_eval_bits(&args, 32)
-                        .unwrap();
-                    value as u32 as i32
+                    let code = axiom_verify::implementation_to_ami(contract).unwrap();
+                    axiom_verify::reference::eval_ami(&code, &args).unwrap() as i32
                 })
                 .collect();
             (owe, sends)
