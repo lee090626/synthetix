@@ -137,7 +137,7 @@ fn ensure_built(config: &Path, output: &Path) -> Result<(), String> {
     // Removed first: a failed build must not leave a key that matches its old files.
     let _ = fs::remove_file(&marker);
     crate::web::build_with_options(config, output, None, false)?;
-    fs::write(&marker, key).map_err(|error| format!("cannot write {}: {error}", marker.display()))
+    crate::write_file(&marker, key)
 }
 
 /// Whether `output` holds a build made from `key` whose bundle files are all
@@ -207,13 +207,7 @@ mod adversarial;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn xorshift(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
+    use crate::test_rng::xorshift;
 
     /// One to three non-empty sources and a non-empty config, all random.
     fn random_inputs(state: &mut u64) -> (Vec<(PathBuf, Vec<u8>)>, Vec<u8>) {

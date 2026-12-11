@@ -127,12 +127,13 @@ fn detect(app: &Path) -> Result<(&'static str, String), String> {
     match languages.as_slice() {
         [emit] => Ok((emit, found[0].0.to_string())),
         [] => Err(format!(
-            "cannot tell this app's language: none of {} is here; choose one: axiom init --emit js|rust|python|go",
+            "cannot tell this app's language: none of {} is here; choose one: axiom init --emit {}",
             MARKERS
                 .iter()
                 .map(|(file, _)| *file)
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            crate::web::emit_names("|")
         )),
         _ => Err(format!(
             "this folder has more than one language: {}; choose one: axiom init --emit <language>",
@@ -146,13 +147,7 @@ fn detect(app: &Path) -> Result<(&'static str, String), String> {
 }
 
 fn language_name(emit: &str) -> &'static str {
-    match emit {
-        "js" => "JavaScript/TypeScript",
-        "rust" => "Rust",
-        "python" => "Python",
-        "go" => "Go",
-        _ => "unknown",
-    }
+    crate::web::emit_named(emit).map_or("unknown", |target| target.title)
 }
 
 /// How the app imports and calls the starter rules, in its own language.

@@ -10,7 +10,7 @@ use std::{
 };
 
 mod support;
-use support::temp_project;
+use support::{run_lines, temp_project};
 
 const VERIFIED: [&str; 6] = [
     "app.wasm",
@@ -108,20 +108,7 @@ fn eval(dir: &Path, exprs: &[&str]) -> Vec<String> {
         "const m=await import('{}');{body}",
         dir.join("dist/contracts.js").display()
     );
-    let out = Command::new("node")
-        .args(["--input-type=module", "-e", &script])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(String::from)
-        .collect()
+    run_lines("node", &["--input-type=module", "-e", &script], dir, "")
 }
 
 fn assert_checks(dir: &Path, tag: &str, step: &str, checks: &[(&str, &str)]) {

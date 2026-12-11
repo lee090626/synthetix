@@ -1,12 +1,15 @@
 //! Checks a rule's proof with Lean (`--lean`, issue #211).
 
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use axiom_ami::Expr;
 use axiom_parser::Contract;
 use axiom_verify::lean::{LeanExport, export, export_split, splits_first};
+
+/// What to try when Lean leaves a rule unproven.
+pub const HINT_ADVICE: &str =
+    "a `hint` line can help (docs/writing-specs.md, \"Proving with Lean\")";
 
 pub enum Outcome {
     Proved,
@@ -67,7 +70,7 @@ fn check(export: LeanExport, path: &Path) -> Result<Outcome, String> {
         LeanExport::Source(source) => source,
         LeanExport::NotCovered(reason) => return Ok(Outcome::NotCovered(reason)),
     };
-    fs::write(path, source).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    crate::write_file(path, source)?;
     Ok(match Command::new("lean").arg(path).output() {
         Err(_) => Outcome::Skipped,
         Ok(run) if run.status.success() => Outcome::Proved,

@@ -10,33 +10,19 @@ mod support;
 use support::{axiom, temp_project};
 
 /// Loads the generated `app.js` and `app.wasm` in Node with a small DOM.
-const DOM_PAGE: &str = r#"
+fn dom_page() -> String {
+    [
+        r#"
 const fs = require('node:fs');
 const vm = require('node:vm');
 const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
-class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.value = ''; this.checked = false; this.hidden = true; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-  dispatch(name) { this.listeners[name]?.({ target: this }); }
-  click() { this.listeners.click?.(); }
+"#,
+        support::PAGE_DOM,
+        r#"vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
+"#,
+    ]
+    .concat()
 }
-const root = new Element('main');
-const error = new Element('div');
-global.window = {};
-global.location = { reload() {} };
-global.localStorage = { getItem() { return null; }, setItem() {} };
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
-vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
-"#;
 
 fn scratch(name: &str) -> PathBuf {
     temp_project(&format!("text-{name}"), &[])
@@ -136,7 +122,7 @@ fn page_text_state_is_a_select_of_the_type_values_and_runs() {
 
     // The generated page runs in Node with a small DOM: the input is a select
     // of the values, a text picks its place, and an empty text is an error.
-    let script = [DOM_PAGE, r#"
+    let script = [dom_page().as_str(), r#"
 (async () => {
   for (let attempt = 0; attempt < 100 && !window.synthetix; attempt++)
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -230,7 +216,7 @@ fn page_literal_text_is_a_type_value() {
     let (ok, text) = axiom(&dir, &["build"]);
     assert!(ok, "{text}");
     let script = [
-        DOM_PAGE,
+        dom_page().as_str(),
         r#"
 (async () => {
   for (let attempt = 0; attempt < 100 && !window.synthetix; attempt++)

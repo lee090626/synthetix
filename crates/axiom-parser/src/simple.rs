@@ -1429,12 +1429,7 @@ pub fn check_ranges(
     contract: &Contract,
     known: &[(String, i128, i128)],
 ) -> Result<(i128, i128), String> {
-    let limits = match (contract.return_type == Type::I32, contract.wide) {
-        (true, false) => (i128::from(i32::MIN), i128::from(i32::MAX)),
-        (false, false) => (0, i128::from(u32::MAX)),
-        (true, true) => (i128::from(i64::MIN), i128::from(i64::MAX)),
-        (false, true) => (0, i128::from(u64::MAX)),
-    };
+    let limits = crate::word_range(contract.return_type == Type::I32, contract.wide);
     let mut facts = Facts {
         limits,
         calls: known,
@@ -1451,10 +1446,8 @@ pub fn check_ranges(
     }
     let mut answer = limits;
     for ensures in &contract.ensures {
-        if let SpecExpr::Binary(BinaryOp::Eq, left, right) = ensures
-            && matches!(left.as_ref(), SpecExpr::Ident(name) if name == "result")
-        {
-            answer = range(right, &facts, &contract.name)?;
+        if let Some(value) = ensures.result_equality() {
+            answer = range(value, &facts, &contract.name)?;
             // `promise` lines after it may use the answer's range.
             facts
                 .bounds
@@ -2807,6 +2800,20 @@ fn unbounded_inputs(expr: &SpecExpr, facts: &Facts, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_range_does_not_depend_on_which_side_result_is_on() {
+        let module = crate::parse_module("inc(x)\n  need x <= 10\n  always -> x + 1\n").unwrap();
+        let mut contract = module.contracts[0].clone();
+        assert_eq!(check_ranges(&contract, &[]), Ok((1, 11)));
+        for ensures in &mut contract.ensures {
+            if let SpecExpr::Binary(BinaryOp::Eq, left, right) = ensures {
+                std::mem::swap(left, right);
+            }
+        }
+        assert!(contract.ensures.iter().any(|e| matches!(e, SpecExpr::Binary(BinaryOp::Eq, _, right) if matches!(right.as_ref(), SpecExpr::Ident(name) if name == "result"))));
+        assert_eq!(check_ranges(&contract, &[]), Ok((1, 11)));
+    }
 
     const FIT: &str = "# note\nfit_price(price, min, max)\n  need min <= max\n\n  price < min -> min\n  price > max -> max\n  else -> price\n";
 

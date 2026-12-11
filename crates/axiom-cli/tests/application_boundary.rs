@@ -1,5 +1,7 @@
 use std::{fs, path::Path, process::Command, time::SystemTime};
 
+mod support;
+
 fn mul8_fixture() -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/legacy/basics/mul8.ax")
@@ -238,7 +240,8 @@ page Account {
     )
     .unwrap();
 
-    let runtime = r#"
+    let runtime = [
+        r#"
 const fs = require('node:fs');
 const vm = require('node:vm');
 const bytes = fs.readFileSync(process.env.AXIOM_TEST_WASM);
@@ -251,31 +254,9 @@ if (proof.verification.proof_result !== 'VERIFIED'
   throw new Error('proof manifest does not match the verified project');
 const wasmExportNames = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
 if (!wasmExportNames.includes('increment') || wasmExportNames.includes('balance')) throw new Error(`unexpected WASM exports: ${wasmExportNames}`);
-class Element {
-  constructor(tagName) { this.tagName = tagName; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = true; this.textContent = ''; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren() { this.children = []; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-  click() { this.listeners.click?.({ target: this }); }
-}
-const root = new Element('main');
-const error = new Element('div');
-const storage = new Map();
-global.window = {};
-global.location = { reload() {} };
-global.localStorage = {
-  getItem(key) { return storage.get(key) ?? null; },
-  setItem(key, value) { storage.set(key, String(value)); },
-};
-global.document = {
-  querySelector(selector) { return selector === '#app' ? root : error; },
-  createElement(tagName) { return new Element(tagName); },
-};
-global.setInterval = () => 0;
-global.fetch = async (url) => url === './app.wasm'
-  ? { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
-  : { ok: false, text: async () => '' };
-vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_CONFIG, 'utf8'));
+"#,
+        support::PAGE_DOM,
+        r#"vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_CONFIG, 'utf8'));
 vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
 (async () => {
   for (let attempt = 0; attempt < 100 && !window.synthetix; attempt++)
@@ -296,7 +277,7 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
     return request.inputs[0] * 3;
   });
   const apiResult = await window.synthetix.requestExtern('balance', [7], 'count');
-  const envelope = JSON.parse(storage.get('synthetix:Account:state'));
+  const envelope = JSON.parse(localStorage.getItem('synthetix:Account:state'));
   if (envelope.version !== window.synthetix.storageSchemaVersion || envelope.values.count !== 21)
     throw new Error('API state update was not saved in the versioned storage envelope');
   window.synthetix.state.count = 0;
@@ -313,7 +294,9 @@ vm.runInThisContext(fs.readFileSync(process.env.AXIOM_TEST_JS, 'utf8'));
     window.synthetix.config.environment,
   ].join('|'));
 })().catch((failure) => { console.error(failure); process.exitCode = 1; });
-"#;
+"#,
+    ]
+    .concat();
     let runtime_result = Command::new("node")
         .arg("-e")
         .arg(runtime)

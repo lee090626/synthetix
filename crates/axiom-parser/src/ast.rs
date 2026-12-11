@@ -12,6 +12,16 @@ pub enum Type {
     Unknown,
 }
 
+impl Type {
+    /// How many ABI words a value of this type takes: an array's length, else 1.
+    pub fn words(&self) -> usize {
+        match self {
+            Type::FixedArray(_, length) => *length,
+            _ => 1,
+        }
+    }
+}
+
 /// The largest fixed array accepted by the v6.1 proof core.
 pub const MAX_VERIFIED_ARRAY_LEN: usize = 16;
 pub const MAX_VERIFIED_LOOP_ITERATIONS: u32 = 16;
@@ -99,6 +109,22 @@ pub enum SpecExpr {
 }
 
 impl SpecExpr {
+    /// For `result == e` or `e == result`, the other side `e`: the answer this
+    /// clause names. The one place that decides which clauses state the answer.
+    pub fn result_equality(&self) -> Option<&SpecExpr> {
+        let SpecExpr::Binary(BinaryOp::Eq, left, right) = self else {
+            return None;
+        };
+        let is_result = |e: &SpecExpr| matches!(e, SpecExpr::Ident(name) if name == "result");
+        if is_result(left) {
+            Some(right)
+        } else if is_result(right) {
+            Some(left)
+        } else {
+            None
+        }
+    }
+
     /// Rebuilds this expression with `f` applied to each direct child, in source
     /// order (left to right; `For` visits initial, invariant, then body). Leaves
     /// are cloned. Stops at the first error.
@@ -257,6 +283,61 @@ pub struct Contract {
     /// Set on the first field rule of a rule that answers a record
     /// (`quote(a) -> Bill`): one rule per field, called together.
     pub record_answer: Option<RecordAnswer>,
+}
+
+impl Contract {
+    /// A declaration with only its signature; every clause list is empty and
+    /// every option is off. Callers fill in the rest with struct update syntax.
+    pub fn new(
+        kind: DeclarationKind,
+        exported: bool,
+        name: String,
+        params: Vec<Param>,
+        return_type: Type,
+    ) -> Self {
+        Contract {
+            kind,
+            exported,
+            name,
+            params,
+            return_type,
+            implementation: None,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            requires_spans: Vec::new(),
+            ensures_spans: Vec::new(),
+            decimals: 0,
+            labels: Vec::new(),
+            wide: false,
+            list: None,
+            hints: Vec::new(),
+            repeat: None,
+            choices: Vec::new(),
+            answer_choice: None,
+            record_answer: None,
+        }
+    }
+
+    /// Each parameter's name and type, in declaration order.
+    pub fn named_params(&self) -> Vec<(String, Type)> {
+        self.params
+            .iter()
+            .map(|param| (param.name.clone(), param.ty.clone()))
+            .collect()
+    }
+
+    /// The choice type input `input` takes, if it takes one.
+    pub fn choice_of(&self, input: &str) -> Option<&ChoiceType> {
+        self.choices
+            .iter()
+            .find(|(name, _)| name == input)
+            .map(|(_, choice)| choice)
+    }
+
+    /// The answer the first `result == e` (or `e == result`) ensures clause names.
+    pub fn result_value(&self) -> Option<&SpecExpr> {
+        self.ensures.iter().find_map(SpecExpr::result_equality)
+    }
 }
 
 /// A rule answering a record (`quote(price) -> Bill`): each field is the

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod support;
-use support::build_example;
+use support::{build_example, run_go, run_lines};
 
 /// What every harness prints, one line per call.
 const EXPECTED: &[&str] = &[
@@ -26,21 +26,7 @@ fn build(emit: &str) -> PathBuf {
 }
 
 fn run(program: &str, args: &[&str], dir: &Path) -> Vec<String> {
-    let out = Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .env("GOCACHE", dir.join("gocache"))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(String::from)
-        .collect()
+    run_lines(program, args, dir, "")
 }
 
 #[test]
@@ -101,14 +87,5 @@ fn rust_matches_by_hand() {
 fn go_matches_by_hand() {
     let dir = build("go");
     let main = "package main\n\nimport (\n\t\"fmt\"\n\t\"t/contracts\"\n)\n\nfunc q(p, n uint32) {\n\tb, err := contracts.Quote(p, n)\n\tif err != nil {\n\t\tfmt.Println(\"ERR\")\n\t\treturn\n\t}\n\tfmt.Println(b.Goods, b.Tax, b.Size)\n}\n\nfunc must(v uint32, err error) uint32 {\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\treturn v\n}\n\nfunc main() {\n\tq(1000, 12)\n\tq(5, 3)\n\tq(10001, 1)\n\tfmt.Println(must(contracts.Pay(1000, 12)))\n\tfmt.Println(must(contracts.BoxFor(6000)))\n\tfmt.Println(must(contracts.BoxFor(10)))\n\tfmt.Println(must(contracts.OrderTotal(500, 3, contracts.SizeLarge)))\n\tfmt.Println(must(contracts.LargeBoxes([]uint32{contracts.SizeSmall, contracts.SizeLarge, contracts.SizeLarge})))\n}\n";
-    fs::create_dir_all(dir.join("app/contracts")).unwrap();
-    fs::copy(
-        dir.join("dist/contracts.go"),
-        dir.join("app/contracts/contracts.go"),
-    )
-    .unwrap();
-    fs::write(dir.join("app/go.mod"), "module t\n\ngo 1.21\n").unwrap();
-    fs::write(dir.join("app/main.go"), main).unwrap();
-    let go = std::env::var("GO").unwrap_or_else(|_| "go".into());
-    assert_eq!(run(&go, &["run", "."], &dir.join("app")), EXPECTED);
+    assert_eq!(run_go(&dir, main, ""), EXPECTED);
 }

@@ -148,6 +148,9 @@ pub fn synthesize_with_options(
     }
 }
 
+/// The error when Z3 cannot decide a candidate.
+const SOLVER_UNKNOWN: &str = "SOLVER_UNKNOWN: SMT solver returned unknown";
+
 fn search_with_options(
     contract: &Contract,
     options: SynthesisOptions,
@@ -165,10 +168,7 @@ fn search_with_options(
             contract
                 .params
                 .iter()
-                .map(|param| match &param.ty {
-                    Type::FixedArray(_, length) => *length,
-                    _ => 1,
-                })
+                .map(|param| param.ty.words())
                 .sum::<usize>()
                 .saturating_mul(std::mem::size_of::<u32>()),
         )
@@ -237,7 +237,7 @@ fn search_with_options(
                 }
             }
             ProofResult::SolverUnknown => {
-                return Err("SOLVER_UNKNOWN: SMT solver returned unknown".to_string());
+                return Err(SOLVER_UNKNOWN.to_string());
             }
         }
     }
@@ -371,7 +371,7 @@ fn search_with_options(
                     }
                 }
                 ProofResult::SolverUnknown => {
-                    return Err("SOLVER_UNKNOWN: SMT solver returned unknown".to_string());
+                    return Err(SOLVER_UNKNOWN.to_string());
                 }
             }
         }
@@ -445,7 +445,7 @@ fn verify_resource_fallback_candidates(
             ProofResult::Verified => return Ok(Some((candidate, checked))),
             ProofResult::Counterexample(_) => {}
             ProofResult::SolverUnknown => {
-                return Err("SOLVER_UNKNOWN: SMT solver returned unknown".to_string());
+                return Err(SOLVER_UNKNOWN.to_string());
             }
         }
     }
@@ -918,11 +918,7 @@ fn candidate_argument_type(index: usize, contract: &Contract) -> Option<Type> {
         return None;
     }
     for (param_index, param) in contract.params.iter().enumerate() {
-        let width = match &param.ty {
-            Type::FixedArray(_, length) => *length,
-            _ => 1,
-        };
-        if (offsets[param_index]..offsets[param_index] + width).contains(&index) {
+        if (offsets[param_index]..offsets[param_index] + param.ty.words()).contains(&index) {
             return Some(match &param.ty {
                 Type::FixedArray(_, _) => Type::U32,
                 ty => ty.clone(),
@@ -1034,27 +1030,7 @@ fn conditional_candidates(
 ) -> Vec<Expr> {
     let args = argument_candidates(argument_count, limit, started, timeout);
     let conditions = comparison_candidates(&args, limit, started, timeout);
-    let mut candidates = Vec::new();
-
-    for condition in &conditions {
-        for then_branch in &args {
-            for else_branch in &args {
-                if timed_out(started, timeout) {
-                    return dedupe_and_cap(candidates, limit);
-                }
-                candidates.push(Expr::Select {
-                    condition: Box::new(condition.clone()),
-                    then_branch: Box::new(then_branch.clone()),
-                    else_branch: Box::new(else_branch.clone()),
-                });
-                if candidates.len() == limit {
-                    return dedupe_and_cap(candidates, limit);
-                }
-            }
-        }
-    }
-
-    dedupe_and_cap(candidates, limit)
+    select_candidates(&conditions, &args, limit, started, timeout)
 }
 
 fn constant_conditional_candidates(
@@ -1098,12 +1074,27 @@ fn constant_conditional_candidates(
         }
     }
 
+    select_candidates(&conditions, &values, limit, started, timeout)
+}
+
+/// `if c { a } else { b }` for each condition and each pair of `values`, in
+/// order, until `limit` candidates or the timeout.
+fn select_candidates(
+    conditions: &[Expr],
+    values: &[Expr],
+    limit: usize,
+    started: Instant,
+    timeout: Option<Duration>,
+) -> Vec<Expr> {
     let mut candidates = Vec::new();
-    for condition in &conditions {
-        for then_branch in &values {
-            for else_branch in &values {
+    if limit == 0 {
+        return candidates;
+    }
+    'all: for condition in conditions {
+        for then_branch in values {
+            for else_branch in values {
                 if timed_out(started, timeout) {
-                    return dedupe_and_cap(candidates, limit);
+                    break 'all;
                 }
                 candidates.push(Expr::Select {
                     condition: Box::new(condition.clone()),
@@ -1111,12 +1102,11 @@ fn constant_conditional_candidates(
                     else_branch: Box::new(else_branch.clone()),
                 });
                 if candidates.len() == limit {
-                    return candidates;
+                    break 'all;
                 }
             }
         }
     }
-
     dedupe_and_cap(candidates, limit)
 }
 
@@ -1256,19 +1246,8 @@ fn unique_in_order(expressions: impl Iterator<Item = Expr>, limit: usize) -> Vec
 /// FNV-1a over the derived `Hash` bytes. Only used to choose a bucket, so it
 /// needs to be cheap, not collision-resistant.
 fn expression_hash(expr: &Expr) -> u64 {
-    struct Fnv(u64);
-    impl std::hash::Hasher for Fnv {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-        fn write(&mut self, bytes: &[u8]) {
-            for byte in bytes {
-                self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
-    }
     use std::hash::Hash;
-    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut hasher = axiom_ami::Fnv1a::default();
     expr.hash(&mut hasher);
     std::hash::Hasher::finish(&hasher)
 }
@@ -1303,10 +1282,7 @@ fn sample_inputs(
     }
     let mut samples = vec![Vec::new()];
     for param in &contract.params {
-        let width = match &param.ty {
-            Type::FixedArray(_, length) => *length,
-            _ => 1,
-        };
+        let width = param.ty.words();
         let values: &[u32] = if param.ty == Type::Bool {
             &[0, 1]
         } else {
@@ -2294,6 +2270,12 @@ mod tests {
             ),
         ];
 
+        assert_backends_agree(cases);
+    }
+
+    /// Each candidate is proven against its contract, and on every input the
+    /// AMI evaluator, the WASM module and the reference evaluator agree.
+    fn assert_backends_agree(cases: Vec<(&str, Expr, Vec<Vec<u32>>)>) {
         for (source, candidate, inputs) in cases {
             let contract = parse(source).unwrap();
             assert_eq!(
@@ -2360,32 +2342,6 @@ mod tests {
             ),
         ];
 
-        for (source, candidate, inputs) in cases {
-            let contract = parse(source).unwrap();
-            assert_eq!(
-                axiom_verify::verify(&contract, &candidate).unwrap(),
-                ProofResult::Verified,
-                "Z3 rejected {source}"
-            );
-            let module = axiom_wasm::emit(&candidate, contract.params.len() as u32).unwrap();
-
-            for args in inputs {
-                let reference = axiom_verify::reference::eval_ami(&candidate, &args).unwrap();
-                assert_eq!(
-                    candidate.eval(&args),
-                    reference,
-                    "AMI mismatch for {source}"
-                );
-                assert_eq!(
-                    axiom_wasm::run_with_args(&module, &args).unwrap(),
-                    reference,
-                    "WASM mismatch for {source}"
-                );
-                assert!(
-                    axiom_verify::reference::contract_holds(&contract, &candidate, &args).unwrap(),
-                    "reference contract mismatch for {source}"
-                );
-            }
-        }
+        assert_backends_agree(cases);
     }
 }

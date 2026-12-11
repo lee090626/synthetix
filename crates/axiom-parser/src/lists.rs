@@ -839,12 +839,7 @@ fn split(
         )
     };
     let wide = head.suffix.contains("with big numbers");
-    let (low, high) = match (signed, wide) {
-        (true, false) => (i128::from(i32::MIN), i128::from(i32::MAX)),
-        (false, false) => (0, i128::from(u32::MAX)),
-        (true, true) => (i128::from(i64::MIN), i128::from(i64::MAX)),
-        (false, true) => (0, i128::from(u64::MAX)),
-    };
+    let (low, high) = crate::word_range(signed, wide);
     // The lowest and highest sum of `max` (or `least`) items in `lo..hi`.
     let total = |lo: i128, hi: i128| {
         let (fewest, most) = (i128::from(least), i128::from(max));

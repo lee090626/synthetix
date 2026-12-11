@@ -127,7 +127,7 @@ pub fn eval_spec(
             args.len()
         ));
     }
-    let elaborated = typed::elaborate(expr, &params_of(contract), Some(&contract.return_type))?;
+    let elaborated = typed::elaborate(expr, &contract.named_params(), Some(&contract.return_type))?;
     let term = elaborated
         .term
         .ok_or_else(|| "non-scalar expressions cannot be evaluated as contracts".to_string())?;
@@ -152,7 +152,7 @@ pub fn contract_holds(contract: &Contract, candidate: &Expr, args: &[u32]) -> Re
         }
     }
 
-    let params = params_of(contract);
+    let params = contract.named_params();
     let requires = contract
         .requires
         .iter()
@@ -182,14 +182,6 @@ pub fn contract_holds(contract: &Contract, candidate: &Expr, args: &[u32]) -> Re
 /// Clauses are never elaborated with self-calls (the checker rejects them), so
 /// this is reached only by a fn body evaluated as a clause.
 const SELF_CALL_IN_CLAUSE: &str = "self-calls are only evaluated in fn implementations";
-
-fn params_of(contract: &Contract) -> Vec<(String, Type)> {
-    contract
-        .params
-        .iter()
-        .map(|param| (param.name.clone(), param.ty.clone()))
-        .collect()
-}
 
 /// The inputs and the bound slots while an expression runs.
 struct Cx<'a> {
@@ -226,26 +218,16 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// Stores `value` in `slot`. Slots are allocated in stack order, so a slot is
-/// either in use already or is the next one.
-fn set<T>(slots: &mut Vec<T>, slot: usize, value: T) {
-    if slot < slots.len() {
-        slots[slot] = value;
-    } else {
-        slots.push(value);
-    }
-}
-
 fn bind_bool(cx: &mut Cx<'_>, slot: usize, value: bool) {
-    set(&mut cx.bools, slot, value);
+    crate::set_slot(&mut cx.bools, slot, value);
 }
 
 fn bind_num(cx: &mut Cx<'_>, slot: usize, value: u32) {
-    set(&mut cx.nums, slot, value);
+    crate::set_slot(&mut cx.nums, slot, value);
 }
 
 fn bind_arr(cx: &mut Cx<'_>, slot: usize, value: Vec<u32>) {
-    set(&mut cx.arrs, slot, value);
+    crate::set_slot(&mut cx.arrs, slot, value);
 }
 
 /// Evaluates `term` and stores it in `slot`, where its body reads it.

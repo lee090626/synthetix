@@ -22,6 +22,12 @@ let __storageMigration = typeof window.synthetixStorageMigration === 'function'
 const __storagePrefix = `synthetix:${__page.name}:`;
 const __storageKey = `${__storagePrefix}state`;
 
+// What `lastEffect` reports for `run`, while it is the latest effect.
+function setLastEffect(run, status, extra = {}) {
+  if (__latestEffectId === run.id)
+    __lastEffect = { name: run.name, status, ...extra, requestId: run.id, targetState: run.targetState };
+}
+
 function getPath(scope, path) {
   return path.split('.').reduce((value, part) => value?.[part], scope);
 }
@@ -76,6 +82,9 @@ function binary(op, left, right) {
       if (right === 0) throw new Error('division by zero');
       return (left % right) >>> 0;
     case 'shl': return (left << (right & 31)) >>> 0;
+    case 'bit_and': return (left & right) >>> 0;
+    case 'bit_or': return (left | right) >>> 0;
+    case 'bit_xor': return (left ^ right) >>> 0;
     case 'eq': return left === right;
     case 'ne': return left !== right;
     case 'lt': return left < right;
@@ -722,8 +731,7 @@ async function boot() {
           || (target !== null && run.targetState !== target && run.name !== target)) continue;
         run.status = 'CANCELLED';
         run.controller.abort();
-        if (__latestEffectId === run.id)
-          __lastEffect = { name: run.name, status: 'CANCELLED', requestId: run.id, targetState: run.targetState };
+        setLastEffect(run, 'CANCELLED');
         cancelled = true;
       }
       return cancelled;
@@ -786,7 +794,7 @@ async function boot() {
       __effectRuns.set(key, run);
       __effectRetries.delete(key);
       __latestEffectId = run.id;
-      __lastEffect = { name, status: 'LOADING', requestId: run.id, targetState };
+      setLastEffect(run, 'LOADING');
       let retryRequest = null;
       try {
         if (!request || typeof request.name !== 'string' || !Array.isArray(request.inputs))
@@ -824,7 +832,7 @@ async function boot() {
         }
         run.status = 'SUCCEEDED';
         if (__latestEffectId === run.id) {
-          __lastEffect = { name, status: 'SUCCEEDED', response: result, requestId: run.id, targetState };
+          setLastEffect(run, 'SUCCEEDED', { response: result });
           clearApplicationError();
         }
         return result;
@@ -832,15 +840,13 @@ async function boot() {
         if (__effectRuns.get(key) !== run) return undefined;
         if (controller.signal.aborted || error?.name === 'AbortError') {
           run.status = 'CANCELLED';
-          if (__latestEffectId === run.id)
-            __lastEffect = { name, status: 'CANCELLED', requestId: run.id, targetState };
+          setLastEffect(run, 'CANCELLED');
           return undefined;
         }
         const failure = reportApplicationError(error, null, request?.source);
         run.status = 'ERROR';
         if (retryRequest) __effectRetries.set(key, { request: retryRequest, targetState });
-        if (__latestEffectId === run.id)
-          __lastEffect = { name, status: 'ERROR', error: failure, requestId: run.id, targetState };
+        setLastEffect(run, 'ERROR', { error: failure });
         throw failure;
       }
     },

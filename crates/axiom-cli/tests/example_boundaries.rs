@@ -10,11 +10,13 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::Duration,
 };
+
+mod support;
+use support::{PYTHON_NUMBERS, run_lines, run_python};
 
 use axiom_ami::Expr;
 use axiom_parser::{Contract, Type};
@@ -42,18 +44,6 @@ for (const line of lines) {
   try { console.log(String(m[name](...args.map(Number)))); }
   catch (e) { console.log(e instanceof RangeError ? 'ERR' : 'THROW:' + e.constructor.name); }
 }
-"#;
-
-const PY_HARNESS: &str = r#"
-import sys
-sys.path.insert(0, sys.argv[1])
-import contracts as c
-for line in sys.stdin:
-    name, *args = line.split()
-    try:
-        print(getattr(c, name)(*map(int, args)))
-    except c.AxiomError:
-        print("ERR")
 "#;
 
 struct Rule {
@@ -276,32 +266,6 @@ fn emit(project: &Path, target: &str) -> PathBuf {
     dir.join("dist")
 }
 
-fn run(program: &str, args: &[&str], input: &str) -> Vec<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Write from another thread: a child that answers line by line fills its
-    // stdout pipe while we are still writing, and both would block.
-    let mut stdin = child.stdin.take().unwrap();
-    let input = input.to_owned();
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let out = child.wait_with_output().unwrap();
-    writer.join().unwrap().unwrap();
-    assert!(
-        out.status.success(),
-        "{program}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(String::from)
-        .collect()
-}
-
 /// Whether `program` runs. On CI (`CI` set) a missing one fails the test, so
 /// the emitted code is never skipped there.
 fn available(program: &str) -> bool {
@@ -380,7 +344,7 @@ fn check_project(project: &Path, skipped: &mut Vec<String>) -> Tally {
         let js = dist.join("contracts.js");
         targets.push((
             "js",
-            run(
+            run_lines(
                 "node",
                 &[
                     "--input-type=module",
@@ -388,6 +352,7 @@ fn check_project(project: &Path, skipped: &mut Vec<String>) -> Tally {
                     JS_HARNESS,
                     js.to_str().unwrap(),
                 ],
+                &dist,
                 &input,
             ),
         ));
@@ -398,11 +363,7 @@ fn check_project(project: &Path, skipped: &mut Vec<String>) -> Tally {
         let dist = emit(project, "python");
         targets.push((
             "python",
-            run(
-                "python3",
-                &["-I", "-c", PY_HARNESS, dist.to_str().unwrap()],
-                &input,
-            ),
+            run_python(dist.parent().unwrap(), PYTHON_NUMBERS, &input),
         ));
     } else {
         eprintln!(

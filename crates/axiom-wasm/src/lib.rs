@@ -119,32 +119,24 @@ pub fn run(wasm: &[u8], input: u32) -> Result<u32, String> {
 
 /// Executes a generated module with `u32` arguments and one `u32` result.
 pub fn run_with_args(wasm: &[u8], inputs: &[u32]) -> Result<u32, String> {
-    let (engine, module) = compiled(wasm)?;
-    let mut store = Store::new(&engine, ());
-    let linker = Linker::new(&engine);
-    let instance = linker
-        .instantiate_and_start(&mut store, &module)
-        .map_err(|error| format!("cannot instantiate WASM: {error}"))?;
-    let function = instance
-        .get_func(&store, "run")
-        .ok_or_else(|| "invalid run export: missing function".to_string())?;
-    let inputs = inputs
-        .iter()
-        .map(|input| Val::I32(*input as i32))
-        .collect::<Vec<_>>();
-    let mut outputs = vec![Val::I32(0)];
-    function
-        .call(&mut store, &inputs, &mut outputs)
-        .map_err(|error| format!("WASM execution failed: {error}"))?;
-    outputs
-        .first()
-        .and_then(Val::i32)
+    let inputs = inputs.iter().map(|input| Val::I32(*input as i32)).collect();
+    run_export(wasm, inputs, Val::I32(0))?
+        .i32()
         .map(|result| result as u32)
         .ok_or_else(|| "WASM run returned a non-i32 result".to_string())
 }
 
 /// Executes a module from [`emit_wide`] with `u64` arguments and result.
 pub fn run_wide(wasm: &[u8], inputs: &[u64]) -> Result<u64, String> {
+    let inputs = inputs.iter().map(|input| Val::I64(*input as i64)).collect();
+    run_export(wasm, inputs, Val::I64(0))?
+        .i64()
+        .map(|result| result as u64)
+        .ok_or_else(|| "WASM run returned a non-i64 result".to_string())
+}
+
+/// Calls the module's `run` export once; `output` gives the result's type.
+fn run_export(wasm: &[u8], inputs: Vec<Val>, output: Val) -> Result<Val, String> {
     let (engine, module) = compiled(wasm)?;
     let mut store = Store::new(&engine, ());
     let instance = Linker::new(&engine)
@@ -153,19 +145,12 @@ pub fn run_wide(wasm: &[u8], inputs: &[u64]) -> Result<u64, String> {
     let function = instance
         .get_func(&store, "run")
         .ok_or_else(|| "invalid run export: missing function".to_string())?;
-    let inputs = inputs
-        .iter()
-        .map(|input| Val::I64(*input as i64))
-        .collect::<Vec<_>>();
-    let mut outputs = vec![Val::I64(0)];
+    let mut outputs = [output];
     function
         .call(&mut store, &inputs, &mut outputs)
         .map_err(|error| format!("WASM execution failed: {error}"))?;
-    outputs
-        .first()
-        .and_then(Val::i64)
-        .map(|result| result as u64)
-        .ok_or_else(|| "WASM run returned a non-i64 result".to_string())
+    let [result] = outputs;
+    Ok(result)
 }
 
 /// Lowers AMI to stack code. Every value is one word (`i32`, or `i64` when

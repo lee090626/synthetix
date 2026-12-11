@@ -158,20 +158,8 @@ impl<'a> Parser<'a> {
             } else {
                 None
             });
-            match self.current {
-                Token::Comma => {
-                    self.advance()?;
-                    if self.current == Token::RBrace {
-                        break;
-                    }
-                }
-                Token::RBrace => break,
-                ref other => {
-                    return Err(self.error(format!(
-                        "Expected ',' or '}}' in import list, found {:?}",
-                        other
-                    )));
-                }
+            if !self.list_continues(Token::RBrace, '}', "in import list")? {
+                break;
             }
         }
         self.expect(Token::RBrace)?;
@@ -275,27 +263,13 @@ impl<'a> Parser<'a> {
         self.expect(Token::Fn)?;
         let (name, params, return_type) = self.parse_signature()?;
         self.expect(Token::Semi)?;
-        Ok(Contract {
-            kind: DeclarationKind::Extern,
+        Ok(Contract::new(
+            DeclarationKind::Extern,
             exported,
             name,
             params,
             return_type,
-            implementation: None,
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            requires_spans: Vec::new(),
-            ensures_spans: Vec::new(),
-            decimals: 0,
-            labels: Vec::new(),
-            wide: false,
-            list: None,
-            hints: Vec::new(),
-            repeat: None,
-            choices: Vec::new(),
-            answer_choice: None,
-            record_answer: None,
-        })
+        ))
     }
 
     fn parse_signature(&mut self) -> Result<(String, Vec<Param>, Type), String> {
@@ -312,20 +286,8 @@ impl<'a> Parser<'a> {
                 ty,
             });
 
-            match self.current {
-                Token::Comma => {
-                    self.advance()?;
-                    if self.current == Token::RParen {
-                        break;
-                    }
-                }
-                Token::RParen => break,
-                ref other => {
-                    return Err(self.error(format!(
-                        "Expected ',' or ')' after parameter, found {:?}",
-                        other
-                    )));
-                }
+            if !self.list_continues(Token::RParen, ')', "after parameter")? {
+                break;
             }
         }
         self.expect(Token::RParen)?;
@@ -402,26 +364,35 @@ impl<'a> Parser<'a> {
         self.expect(Token::RBrace)?;
 
         Ok(Contract {
-            kind,
-            exported,
-            name,
-            params,
-            return_type,
             implementation,
             requires,
             ensures,
             requires_spans,
             ensures_spans,
-            decimals: 0,
-            labels: Vec::new(),
-            wide: false,
-            list: None,
             hints,
-            repeat: None,
-            choices: Vec::new(),
-            answer_choice: None,
-            record_answer: None,
+            ..Contract::new(kind, exported, name, params, return_type)
         })
+    }
+
+    /// After a list item: `,` continues the list (a trailing one is allowed)
+    /// and `close` ends it. False at the end of the list.
+    fn list_continues(
+        &mut self,
+        close: Token,
+        close_text: char,
+        place: &str,
+    ) -> Result<bool, String> {
+        if self.current == Token::Comma {
+            self.advance()?;
+            Ok(self.current != close)
+        } else if self.current == close {
+            Ok(false)
+        } else {
+            Err(self.error(format!(
+                "Expected ',' or '{close_text}' {place}, found {:?}",
+                self.current
+            )))
+        }
     }
 
     fn parse_page(&mut self) -> Result<Page, String> {
@@ -710,20 +681,8 @@ impl<'a> Parser<'a> {
         while self.current != Token::RParen && self.current != Token::Eof {
             args.push(self.parse_expr(0)?);
             height = height.max(self.height);
-            match self.current {
-                Token::Comma => {
-                    self.advance()?;
-                    if self.current == Token::RParen {
-                        break;
-                    }
-                }
-                Token::RParen => break,
-                ref other => {
-                    return Err(self.error(format!(
-                        "Expected ',' or ')' in argument list, found {:?}",
-                        other
-                    )));
-                }
+            if !self.list_continues(Token::RParen, ')', "in argument list")? {
+                break;
             }
         }
         self.expect(Token::RParen)?;
@@ -849,20 +808,8 @@ impl<'a> Parser<'a> {
                         let value = self.parse_expr(0)?;
                         below = below.max(self.height);
                         fields.push((field, value));
-                        match self.current {
-                            Token::Comma => {
-                                self.advance()?;
-                                if self.current == Token::RBrace {
-                                    break;
-                                }
-                            }
-                            Token::RBrace => break,
-                            ref other => {
-                                return Err(self.error(format!(
-                                    "Expected ',' or '}}' in record literal, found {:?}",
-                                    other
-                                )));
-                            }
+                        if !self.list_continues(Token::RBrace, '}', "in record literal")? {
+                            break;
                         }
                     }
                     self.expect(Token::RBrace)?;

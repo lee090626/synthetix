@@ -56,10 +56,16 @@ pub fn axiom(dir: &Path, args: &[&str]) -> (bool, String) {
 /// Copies `examples/<example>/rules.ax` into a project folder and runs
 /// `axiom build --emit <emit>` there; panics if the build fails.
 pub fn build_example(example_name: &str, tag: &str, emit: &str) -> PathBuf {
+    build_rules(&format!("{tag}-{emit}"), &example(example_name), emit)
+}
+
+/// A project folder `axiom-<tag>-<pid>` with `rules` as its entry, built with
+/// `axiom build --emit <emit>`; panics if the build fails.
+pub fn build_rules(tag: &str, rules: &str, emit: &str) -> PathBuf {
     let dir = temp_project(
-        &format!("{tag}-{emit}"),
+        tag,
         &[
-            ("rules.ax", &example(example_name)),
+            ("rules.ax", rules),
             ("synthetix.toml", "[project]\nentry = \"rules.ax\"\n"),
         ],
     );
@@ -80,16 +86,16 @@ pub fn run_lines(program: &str, args: &[&str], dir: &Path, input: &str) -> Vec<S
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // Write from another thread: a child that answers line by line fills its
+    // stdout pipe while we are still writing, and both would block.
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let out = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
     assert!(
         out.status.success(),
-        "{}",
+        "{program}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout)
@@ -114,10 +120,11 @@ pub fn run_js(dir: &Path, harness: &str, extra: &[&str], input: &str) -> Vec<Str
     run_lines("node", &args, dir, input)
 }
 
-/// Runs the Python `script` with `dist/` of the build folder `dir` as its argument.
+/// Runs the Python `script` (isolated: `-I`) with `dist/` of the build
+/// folder `dir` as its argument.
 pub fn run_python(dir: &Path, script: &str, input: &str) -> Vec<String> {
     let dist = dir.join("dist").display().to_string();
-    run_lines("python3", &["-c", script, &dist], dir, input)
+    run_lines("python3", &["-I", "-c", script, &dist], dir, input)
 }
 
 /// Compiles `main` next to `dist/contracts.rs` of the build folder `dir`
@@ -142,8 +149,19 @@ pub fn run_rust(dir: &Path, main: &str, flags: &[&str], input: &str) -> Vec<Stri
 }
 
 /// Runs the Go `main` as module `t` importing `t/contracts` from
-/// `dist/contracts.go` of the build folder `dir`. Uses `$GO` when set.
+/// `dist/contracts.go` of the build folder `dir`.
 pub fn run_go(dir: &Path, main: &str, input: &str) -> Vec<String> {
+    run_lines(&go(), &["run", "."], &go_module(dir, main), input)
+}
+
+/// `$GO` when set, else `go` on the PATH.
+pub fn go() -> String {
+    std::env::var("GO").unwrap_or_else(|_| "go".into())
+}
+
+/// Lays out `dir/app`: module `t` with `main` and the package `t/contracts`
+/// from `dist/contracts.go` of the build folder `dir`.
+pub fn go_module(dir: &Path, main: &str) -> PathBuf {
     let app = dir.join("app");
     fs::create_dir_all(app.join("contracts")).unwrap();
     fs::copy(
@@ -153,9 +171,11 @@ pub fn run_go(dir: &Path, main: &str, input: &str) -> Vec<String> {
     .unwrap();
     fs::write(app.join("go.mod"), "module t\n\ngo 1.21\n").unwrap();
     fs::write(app.join("main.go"), main).unwrap();
-    let go = std::env::var("GO").unwrap_or_else(|_| "go".into());
-    run_lines(&go, &["run", "."], &app, input)
+    app
 }
+
+/// The browser a Node page test runs the built page in (see the file).
+pub const PAGE_DOM: &str = include_str!("page_dom.js");
 
 /// A pseudo-random step (PCG multiplier) for reproducible test inputs.
 pub fn next(seed: &mut u64) -> u64 {
@@ -170,4 +190,130 @@ pub fn first_product_fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/first-product")
         .join(format!("{name}.ax"))
+}
+
+/// 300 `use settle for 4` cases from the reference evaluator (independent of
+/// the one the emitters share): four balances that
+/// add up to 0, and the 16 transfers `settle_4_i_j` gives, in `(i, j)` order.
+pub fn settle_cases() -> Vec<(Vec<i32>, Vec<i32>)> {
+    let module = axiom_parser::parse_module("use settle for 4\n").unwrap();
+    let mut seed = 11u64;
+    (0..300)
+        .map(|_| {
+            let mut owe: Vec<i32> = (0..3)
+                .map(|_| (next(&mut seed) % 2_000_001) as i32 - 1_000_000)
+                .collect();
+            // `settle` needs balances that add up to 0.
+            owe.push(-owe.iter().sum::<i32>());
+            let args: Vec<u32> = owe.iter().map(|v| *v as u32).collect();
+            let sends = (1..=4)
+                .flat_map(|i| (1..=4).map(move |j| (i, j)))
+                .map(|(i, j)| {
+                    let contract = module
+                        .contracts
+                        .iter()
+                        .find(|c| c.name == format!("settle_4_{i}_{j}"))
+                        .unwrap();
+                    let code = axiom_verify::implementation_to_ami(contract).unwrap();
+                    axiom_verify::reference::eval_ami(&code, &args).unwrap() as i32
+                })
+                .collect();
+            (owe, sends)
+        })
+        .collect()
+}
+
+/// One call of a 64-bit rule and the answer the AMI evaluator gives, or
+/// `ERR` when a `need` line rejects the inputs.
+pub struct Case {
+    pub rule: String,
+    pub args: Vec<u64>,
+    pub answer: String,
+}
+
+/// 200 cases for each rule of `contracts` that synthesizes on its own (rules
+/// that call other rules need the project linker; their callees are covered),
+/// with the rules compared. Inputs are mostly inside the `need` lines.
+pub fn big_number_cases(
+    contracts: &[axiom_parser::Contract],
+) -> (Vec<&axiom_parser::Contract>, Vec<Case>) {
+    let compared: Vec<_> = contracts
+        .iter()
+        .filter_map(|c| {
+            axiom_synth::synthesize_with_options(c, Default::default())
+                .ok()
+                .map(|code| (c, code))
+        })
+        .collect();
+    let mut seed = 7u64;
+    let mut cases = Vec::new();
+    for (contract, code) in &compared {
+        let requires = axiom_synth::lower_requires(contract).unwrap();
+        for _ in 0..200 {
+            let args: Vec<u64> = contract
+                .params
+                .iter()
+                .map(|_| match next(&mut seed) % 4 {
+                    0 => next(&mut seed) % 40,
+                    1 => next(&mut seed) % 1_100_000_000_000,
+                    2 => next(&mut seed) % 10_000,
+                    _ => next(&mut seed) % 20_000_000,
+                })
+                .collect();
+            let allowed = requires
+                .as_ref()
+                .is_none_or(|r| r.try_eval_bits(&args, 64).unwrap() != 0);
+            let answer = if allowed {
+                let value = code.try_eval_bits(&args, 64).unwrap();
+                match contract.return_type {
+                    axiom_parser::Type::I32 => (value as i64).to_string(),
+                    _ => value.to_string(),
+                }
+            } else {
+                "ERR".to_string()
+            };
+            cases.push(Case {
+                rule: contract.name.clone(),
+                args,
+                answer,
+            });
+        }
+    }
+    assert!(cases.len() >= 1000, "too few rules compared");
+    assert!(cases.iter().any(|c| c.answer == "ERR"));
+    assert!(cases.iter().any(|c| c.answer.starts_with('-')));
+    (compared.into_iter().map(|(c, _)| c).collect(), cases)
+}
+
+/// `name a b c` input lines for `cases`, and the answers expected back.
+pub fn case_lines(cases: &[Case]) -> (String, Vec<String>) {
+    let input = cases
+        .iter()
+        .map(|case| {
+            let args: Vec<String> = case.args.iter().map(u64::to_string).collect();
+            format!("{} {}\n", case.rule, args.join(" "))
+        })
+        .collect();
+    (
+        input,
+        cases.iter().map(|case| case.answer.clone()).collect(),
+    )
+}
+
+/// Input rows and expected lines for [`settle_cases`]: transfers printed in
+/// brackets and joined by `separator`.
+pub fn settle_lines(separator: &str) -> (String, Vec<String>) {
+    let cases = settle_cases();
+    let input = cases
+        .iter()
+        .map(|(owe, _)| owe.iter().map(i32::to_string).collect::<Vec<_>>().join(" ") + "\n")
+        .collect();
+    let expected = cases
+        .iter()
+        .map(|(_, sends)| {
+            let sends: Vec<String> = sends.iter().map(i32::to_string).collect();
+            format!("[{}]", sends.join(separator))
+        })
+        .collect();
+    (input, expected)
 }

@@ -36,7 +36,7 @@ impl Lowered for Sc {
     }
     fn with_defined(self, additional: Expr) -> Self {
         Sc {
-            defined: and_expr(additional, self.defined),
+            defined: Expr::conjoin(additional, self.defined),
             ..self
         }
     }
@@ -48,7 +48,7 @@ impl Lowered for Ar {
     }
     fn with_defined(self, additional: Expr) -> Self {
         Ar {
-            defined: and_expr(additional, self.defined),
+            defined: Expr::conjoin(additional, self.defined),
             ..self
         }
     }
@@ -70,16 +70,7 @@ struct Cx<'a> {
 
 /// Lowers the root of a `fn` body. A `fn` returns a number or a boolean.
 pub(crate) fn implementation(term: &Term, contract: &Contract) -> Result<Expr, String> {
-    let (offsets, _) = axiom_parser::verified_abi_layout(&contract.params)?;
-    let layout = contract
-        .params
-        .iter()
-        .zip(offsets)
-        .map(|(param, offset)| match &param.ty {
-            axiom_parser::Type::FixedArray(_, length) => (offset, *length),
-            _ => (offset, 1),
-        })
-        .collect();
+    let layout = axiom_parser::verified_param_layout(&contract.params)?;
     let mut cx = Cx {
         layout,
         body: term,
@@ -99,26 +90,16 @@ pub(crate) fn implementation(term: &Term, contract: &Contract) -> Result<Expr, S
     }
 }
 
-/// Stores `value` in `slot`. Slots are allocated in stack order, so a slot is
-/// either in use already or is the next one.
-fn set<T>(slots: &mut Vec<T>, slot: usize, value: T) {
-    if slot < slots.len() {
-        slots[slot] = value;
-    } else {
-        slots.push(value);
-    }
-}
-
 fn bind_bool(cx: &mut Cx<'_>, slot: usize, value: Sc) {
-    set(&mut cx.bools, slot, value);
+    crate::set_slot(&mut cx.bools, slot, value);
 }
 
 fn bind_num(cx: &mut Cx<'_>, slot: usize, value: Sc) {
-    set(&mut cx.nums, slot, value);
+    crate::set_slot(&mut cx.nums, slot, value);
 }
 
 fn bind_arr(cx: &mut Cx<'_>, slot: usize, value: Ar) {
-    set(&mut cx.arrs, slot, value);
+    crate::set_slot(&mut cx.arrs, slot, value);
 }
 
 fn constant(value: u64) -> Sc {
@@ -199,7 +180,7 @@ fn bool_lower(expr: &Bool, cx: &mut Cx<'_>) -> Result<Sc, String> {
             let lhs = bool_lower(lhs, cx)?;
             let rhs = bool_lower(rhs, cx)?;
             if *and {
-                let defined = and_expr(
+                let defined = Expr::conjoin(
                     lhs.defined,
                     Expr::Select {
                         condition: Box::new(lhs.expr.clone()),
@@ -212,7 +193,7 @@ fn bool_lower(expr: &Bool, cx: &mut Cx<'_>) -> Result<Sc, String> {
                     defined,
                 }
             } else {
-                let defined = and_expr(
+                let defined = Expr::conjoin(
                     lhs.defined,
                     Expr::Select {
                         condition: Box::new(lhs.expr.clone()),
@@ -233,7 +214,7 @@ fn bool_lower(expr: &Bool, cx: &mut Cx<'_>) -> Result<Sc, String> {
             let expr = compare_expr(op, signed, lhs.expr, rhs.expr);
             Sc {
                 expr,
-                defined: and_expr(lhs.defined, rhs.defined),
+                defined: Expr::conjoin(lhs.defined, rhs.defined),
             }
         }
         Bool::BoolEq { negate, lhs, rhs } => {
@@ -246,13 +227,13 @@ fn bool_lower(expr: &Bool, cx: &mut Cx<'_>) -> Result<Sc, String> {
             };
             Sc {
                 expr,
-                defined: and_expr(lhs.defined, rhs.defined),
+                defined: Expr::conjoin(lhs.defined, rhs.defined),
             }
         }
         Bool::ArrEq { negate, lhs, rhs } => {
             let lhs = arr_lower(lhs, cx)?;
             let rhs = arr_lower(rhs, cx)?;
-            let defined = and_expr(lhs.defined, rhs.defined);
+            let defined = Expr::conjoin(lhs.defined, rhs.defined);
             let mut comparisons = lhs
                 .elements
                 .into_iter()
@@ -271,7 +252,7 @@ fn bool_lower(expr: &Bool, cx: &mut Cx<'_>) -> Result<Sc, String> {
                 if *negate {
                     or_expr(combined, next)
                 } else {
-                    and_expr(combined, next)
+                    Expr::conjoin(combined, next)
                 }
             });
             Sc { expr, defined }
@@ -280,21 +261,9 @@ fn bool_lower(expr: &Bool, cx: &mut Cx<'_>) -> Result<Sc, String> {
             let condition = bool_lower(condition, cx)?;
             let then_branch = bool_lower(then_branch, cx)?;
             let else_branch = bool_lower(else_branch, cx)?;
-            let defined = Expr::And(
-                Box::new(condition.defined),
-                Box::new(Expr::Select {
-                    condition: Box::new(condition.expr.clone()),
-                    then_branch: Box::new(then_branch.defined),
-                    else_branch: Box::new(else_branch.defined),
-                }),
-            );
             Sc {
-                expr: Expr::Select {
-                    condition: Box::new(condition.expr),
-                    then_branch: Box::new(then_branch.expr),
-                    else_branch: Box::new(else_branch.expr),
-                },
-                defined,
+                expr: select(condition.expr.clone(), then_branch.expr, else_branch.expr),
+                defined: branch_defined(condition, then_branch.defined, else_branch.defined),
             }
         }
         Bool::Let(let_) => {
@@ -322,21 +291,9 @@ fn num_lower(expr: &Num, cx: &mut Cx<'_>) -> Result<Sc, String> {
             let condition = bool_lower(condition, cx)?;
             let then_branch = num_lower(then_branch, cx)?;
             let else_branch = num_lower(else_branch, cx)?;
-            let defined = Expr::And(
-                Box::new(condition.defined),
-                Box::new(Expr::Select {
-                    condition: Box::new(condition.expr.clone()),
-                    then_branch: Box::new(then_branch.defined),
-                    else_branch: Box::new(else_branch.defined),
-                }),
-            );
             Sc {
-                expr: Expr::Select {
-                    condition: Box::new(condition.expr),
-                    then_branch: Box::new(then_branch.expr),
-                    else_branch: Box::new(else_branch.expr),
-                },
-                defined,
+                expr: select(condition.expr.clone(), then_branch.expr, else_branch.expr),
+                defined: branch_defined(condition, then_branch.defined, else_branch.defined),
             }
         }
         NumNode::Index(array, index) => {
@@ -351,7 +308,7 @@ fn num_lower(expr: &Num, cx: &mut Cx<'_>) -> Result<Sc, String> {
                     elements: array.elements,
                     index: Box::new(index.expr),
                 },
-                defined: and_expr(and_expr(array.defined, index.defined), in_bounds),
+                defined: Expr::conjoin(Expr::conjoin(array.defined, index.defined), in_bounds),
             }
         }
         NumNode::Length(array) => {
@@ -401,9 +358,9 @@ fn arr_lower(expr: &Arr, cx: &mut Cx<'_>) -> Result<Ar, String> {
                 .collect();
             Ar {
                 elements,
-                defined: and_expr(
-                    and_expr(array.defined, index.defined),
-                    and_expr(value.defined, in_bounds),
+                defined: Expr::conjoin(
+                    Expr::conjoin(array.defined, index.defined),
+                    Expr::conjoin(value.defined, in_bounds),
                 ),
             }
         }
@@ -411,24 +368,13 @@ fn arr_lower(expr: &Arr, cx: &mut Cx<'_>) -> Result<Ar, String> {
             let condition = bool_lower(condition, cx)?;
             let then_branch = arr_lower(then_branch, cx)?;
             let else_branch = arr_lower(else_branch, cx)?;
-            let defined = Expr::And(
-                Box::new(condition.defined),
-                Box::new(Expr::Select {
-                    condition: Box::new(condition.expr.clone()),
-                    then_branch: Box::new(then_branch.defined),
-                    else_branch: Box::new(else_branch.defined),
-                }),
-            );
             let elements = then_branch
                 .elements
                 .into_iter()
                 .zip(else_branch.elements)
-                .map(|(then_word, else_word)| Expr::Select {
-                    condition: Box::new(condition.expr.clone()),
-                    then_branch: Box::new(then_word),
-                    else_branch: Box::new(else_word),
-                })
+                .map(|(then_word, else_word)| select(condition.expr.clone(), then_word, else_word))
                 .collect();
+            let defined = branch_defined(condition, then_branch.defined, else_branch.defined);
             Ar { elements, defined }
         }
         Arr::Let(let_) => {
@@ -453,14 +399,20 @@ fn lower_loop<T, V: Lowered>(
         bind_num(cx, loop_.index, constant(u64::from(iteration)));
         bind(cx, loop_.acc, current.clone());
         let invariant = bool_lower(&loop_.invariant, cx)?;
-        loop_defined = and_expr(loop_defined, and_expr(invariant.defined, invariant.expr));
+        loop_defined = Expr::conjoin(
+            loop_defined,
+            Expr::conjoin(invariant.defined, invariant.expr),
+        );
         current = lower(&loop_.body, cx)?;
-        loop_defined = and_expr(loop_defined, current.defined().clone());
+        loop_defined = Expr::conjoin(loop_defined, current.defined().clone());
     }
     bind_num(cx, loop_.index, constant(u64::from(loop_.end)));
     bind(cx, loop_.acc, current.clone());
     let invariant = bool_lower(&loop_.invariant, cx)?;
-    loop_defined = and_expr(loop_defined, and_expr(invariant.defined, invariant.expr));
+    loop_defined = Expr::conjoin(
+        loop_defined,
+        Expr::conjoin(invariant.defined, invariant.expr),
+    );
     Ok(current.with_defined(loop_defined))
 }
 
@@ -496,32 +448,32 @@ const RESULT_IN_FN: &str = "result is not available in a fn return expression";
 
 fn arith_lower(op: &Arith, signed: bool, lhs: Sc, rhs: Sc) -> Sc {
     let defined = match op {
-        Arith::SubChecked => and_expr(
-            and_expr(lhs.defined.clone(), rhs.defined.clone()),
+        Arith::SubChecked => Expr::conjoin(
+            Expr::conjoin(lhs.defined.clone(), rhs.defined.clone()),
             Expr::Ge(Box::new(lhs.expr.clone()), Box::new(rhs.expr.clone())),
         ),
-        Arith::Div | Arith::Rem if signed => and_expr(
-            and_expr(lhs.defined.clone(), rhs.defined.clone()),
-            and_expr(
+        Arith::Div | Arith::Rem if signed => Expr::conjoin(
+            Expr::conjoin(lhs.defined.clone(), rhs.defined.clone()),
+            Expr::conjoin(
                 Expr::Ne(Box::new(rhs.expr.clone()), Box::new(Expr::Const(0))),
                 Expr::Select {
                     condition: Box::new(Expr::Eq(
                         Box::new(lhs.expr.clone()),
-                        Box::new(Expr::Const(0x8000_0000)),
+                        Box::new(Expr::Const(crate::signed_min())),
                     )),
                     then_branch: Box::new(Expr::Ne(
                         Box::new(rhs.expr.clone()),
-                        Box::new(Expr::Const(0xffff_ffff)),
+                        Box::new(Expr::Const(crate::mask())),
                     )),
                     else_branch: Box::new(Expr::Const(1)),
                 },
             ),
         ),
-        Arith::Div | Arith::Rem => and_expr(
-            and_expr(lhs.defined.clone(), rhs.defined.clone()),
+        Arith::Div | Arith::Rem => Expr::conjoin(
+            Expr::conjoin(lhs.defined.clone(), rhs.defined.clone()),
             Expr::Ne(Box::new(rhs.expr.clone()), Box::new(Expr::Const(0))),
         ),
-        _ => and_expr(lhs.defined.clone(), rhs.defined.clone()),
+        _ => Expr::conjoin(lhs.defined.clone(), rhs.defined.clone()),
     };
     let (l, r) = (Box::new(lhs.expr), Box::new(rhs.expr));
     let expr = match op {
@@ -540,7 +492,8 @@ fn arith_lower(op: &Arith, signed: bool, lhs: Sc, rhs: Sc) -> Sc {
     Sc { expr, defined }
 }
 
-fn compare_expr(op: &typed::Cmp, signed: bool, lhs: Expr, rhs: Expr) -> Expr {
+/// A typed comparison as AMI: signed operands compare as signed words.
+pub fn compare_expr(op: &typed::Cmp, signed: bool, lhs: Expr, rhs: Expr) -> Expr {
     let (l, r) = (Box::new(lhs), Box::new(rhs));
     match (op, signed) {
         (typed::Cmp::Eq, _) => Expr::Eq(l, r),
@@ -556,13 +509,20 @@ fn compare_expr(op: &typed::Cmp, signed: bool, lhs: Expr, rhs: Expr) -> Expr {
     }
 }
 
-fn and_expr(lhs: Expr, rhs: Expr) -> Expr {
-    match (lhs, rhs) {
-        (Expr::Const(0), _) | (_, Expr::Const(0)) => Expr::Const(0),
-        (Expr::Const(1), rhs) => rhs,
-        (lhs, Expr::Const(1)) => lhs,
-        (lhs, rhs) => Expr::And(Box::new(lhs), Box::new(rhs)),
+fn select(condition: Expr, then_branch: Expr, else_branch: Expr) -> Expr {
+    Expr::Select {
+        condition: Box::new(condition),
+        then_branch: Box::new(then_branch),
+        else_branch: Box::new(else_branch),
     }
+}
+
+/// An `if` is defined when its condition is, and then the branch it takes.
+fn branch_defined(condition: Sc, then_defined: Expr, else_defined: Expr) -> Expr {
+    Expr::And(
+        Box::new(condition.defined),
+        Box::new(select(condition.expr, then_defined, else_defined)),
+    )
 }
 
 fn or_expr(lhs: Expr, rhs: Expr) -> Expr {
