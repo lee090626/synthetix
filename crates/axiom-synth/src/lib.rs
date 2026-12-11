@@ -1246,19 +1246,8 @@ fn unique_in_order(expressions: impl Iterator<Item = Expr>, limit: usize) -> Vec
 /// FNV-1a over the derived `Hash` bytes. Only used to choose a bucket, so it
 /// needs to be cheap, not collision-resistant.
 fn expression_hash(expr: &Expr) -> u64 {
-    struct Fnv(u64);
-    impl std::hash::Hasher for Fnv {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-        fn write(&mut self, bytes: &[u8]) {
-            for byte in bytes {
-                self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
-    }
     use std::hash::Hash;
-    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut hasher = axiom_ami::Fnv1a::default();
     expr.hash(&mut hasher);
     std::hash::Hasher::finish(&hasher)
 }

@@ -1890,12 +1890,7 @@ fn text_choices(
             let Some(param) = definition.contract.params.get(index) else {
                 continue;
             };
-            let Some((_, choice)) = definition
-                .contract
-                .choices
-                .iter()
-                .find(|(n, _)| n == &param.name)
-            else {
+            let Some(choice) = definition.contract.choice_of(&param.name) else {
                 continue;
             };
             match out.iter().find(|(state, _)| state == name) {
@@ -2302,9 +2297,8 @@ fn validate_call(
         let text_choice = actual_type == Type::Text
             && definition
                 .contract
-                .choices
-                .iter()
-                .any(|(n, _)| n == &definition.contract.params[index].name);
+                .choice_of(&definition.contract.params[index].name)
+                .is_some();
         if !widens && !text_choice && !types_compatible_expr(&actual_type, expected_type, arg) {
             return Err(format!(
                 "{}: argument {} of {} has type {:?}, expected {:?}",

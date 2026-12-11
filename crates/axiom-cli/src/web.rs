@@ -13,6 +13,8 @@ use axiom_parser::{
 };
 use axiom_project::{ContractId, LinkedPage, Project, RetainedProjectLoader};
 
+use crate::write_file;
+
 #[derive(Debug, Clone)]
 struct CompiledFunction {
     name: String,
@@ -84,6 +86,8 @@ type Items<'a> = [(&'a axiom_parser::Contract, &'a Expr, Option<&'a Expr>)];
 #[derive(Debug)]
 pub struct Emit {
     pub name: &'static str,
+    /// The language's name for people (`axiom init` prints it).
+    pub title: &'static str,
     files: &'static [&'static str],
     emit: fn(&Items) -> Result<Vec<String>, String>,
 }
@@ -97,21 +101,25 @@ fn emit_js(items: &Items) -> Result<Vec<String>, String> {
 pub const EMITS: &[Emit] = &[
     Emit {
         name: "js",
+        title: "JavaScript/TypeScript",
         files: &["contracts.js", "contracts.d.ts"],
         emit: emit_js,
     },
     Emit {
         name: "rust",
+        title: "Rust",
         files: &["contracts.rs"],
         emit: |i| crate::rs::emit_module(i).map(|s| vec![s]),
     },
     Emit {
         name: "python",
+        title: "Python",
         files: &["contracts.py"],
         emit: |i| crate::py::emit_module(i).map(|s| vec![s]),
     },
     Emit {
         name: "go",
+        title: "Go",
         files: &["contracts.go"],
         emit: |i| crate::go::emit_module(i).map(|s| vec![s]),
     },
@@ -120,12 +128,20 @@ pub const EMITS: &[Emit] = &[
 /// The output language named by `--emit`.
 pub fn emit_named(name: &str) -> Result<&'static Emit, String> {
     EMITS.iter().find(|e| e.name == name).ok_or_else(|| {
-        let names: Vec<&str> = EMITS.iter().map(|e| e.name).collect();
         format!(
             "unknown emit target: {name} (supported: {})",
-            names.join(", ")
+            emit_names(", ")
         )
     })
+}
+
+/// Every `--emit` name, joined by `separator`.
+pub fn emit_names(separator: &str) -> String {
+    EMITS
+        .iter()
+        .map(|e| e.name)
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 /// Every file any output language can write.
@@ -258,9 +274,7 @@ fn build_project(
     }
 
     println!("target: web");
-    println!("contract_check: VALID");
-    println!("synthesis_result: FOUND");
-    println!("proof_result: VERIFIED");
+    crate::print_verified_status();
     println!("verified: {} contract(s)", compiled.len());
     // Effects run host code that no proof covers, so they are counted apart from rules.
     let effects = project
@@ -315,8 +329,9 @@ fn prove_with_lean(compiled: &[CompiledFunction], dir: &Path) -> Result<(), Stri
     }
     if uncovered + unproven > 0 {
         return Err(format!(
-            "Lean did not prove {} rule(s): see the NOT_COVERED and UNPROVEN lines above; a `hint` line can help (docs/writing-specs.md, \"Proving with Lean\")",
-            uncovered + unproven
+            "Lean did not prove {} rule(s): see the NOT_COVERED and UNPROVEN lines above; {}",
+            uncovered + unproven,
+            crate::lean::HINT_ADVICE
         ));
     }
     Ok(())
@@ -333,9 +348,7 @@ pub fn check(config_path: &Path) -> Result<(), String> {
     for linked in &project.contracts {
         crate::print_unreachable_rules(&linked.contract);
     }
-    println!("contract_check: VALID");
-    println!("synthesis_result: FOUND");
-    println!("proof_result: VERIFIED");
+    crate::print_verified_status();
     println!("verified: true");
     Ok(())
 }
@@ -793,20 +806,15 @@ fn spec_fingerprint(project: &Project) -> String {
         .map(|(path, bytes)| (source_label(&project.config.root, path), bytes))
         .collect::<Vec<_>>();
     sources.sort();
-    let mut hash: u64 = 0xcbf29ce484222325;
+    use std::hash::Hasher;
+    let mut hasher = axiom_ami::Fnv1a::default();
     for (label, bytes) in sources {
-        for byte in label
-            .as_bytes()
-            .iter()
-            .chain([0u8].iter())
-            .chain(bytes.iter())
-            .chain([0u8].iter())
-        {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+        hasher.write(label.as_bytes());
+        hasher.write(&[0]);
+        hasher.write(bytes);
+        hasher.write(&[0]);
     }
-    format!("{hash:016x}")
+    format!("{:016x}", hasher.finish())
 }
 
 fn page_html(project: &Project, verified_contracts: usize) -> String {
@@ -1180,13 +1188,8 @@ fn contracts_json(project: &Project) -> String {
                     .params
                     .iter()
                     .map(|param| {
-                        match linked
-                            .contract
-                            .choices
-                            .iter()
-                            .find(|(name, _)| name == &param.name)
-                        {
-                            Some((_, choice)) => format!(
+                        match linked.contract.choice_of(&param.name) {
+                            Some(choice) => format!(
                                 "{{\"name\":{},\"values\":[{}]}}",
                                 json_string(&choice.name),
                                 choice_values_json(&choice.values)
@@ -1411,10 +1414,6 @@ fn proof_json(project: &Project, compiled: &[CompiledFunction]) -> String {
     )
 }
 
-fn write_file(path: &Path, contents: &[u8]) -> Result<(), String> {
-    fs::write(path, contents).map_err(|error| format!("cannot write {}: {error}", path.display()))
-}
-
 fn watch_project(
     config_path: PathBuf,
     output_dir: PathBuf,
@@ -1462,10 +1461,8 @@ fn rebuild_if_changed(
             attempted_paths.sort();
             attempted_paths.dedup();
             *watched_files = attempted_paths;
-            *snapshot = file_snapshot_for(watched_files);
             let mut guard = state.lock().expect("dev state lock poisoned");
-            guard.error = Some(error.clone());
-            eprintln!("build error: {error}");
+            record_build_error(&mut guard, snapshot, watched_files, error);
             return true;
         }
     };
@@ -1518,13 +1515,21 @@ fn rebuild_if_changed(
                 result.verification_cache.elapsed_micros,
             );
         }
-        Err(error) => {
-            *snapshot = file_snapshot_for(watched_files);
-            guard.error = Some(error.clone());
-            eprintln!("build error: {error}");
-        }
+        Err(error) => record_build_error(&mut guard, snapshot, watched_files, error),
     }
     true
+}
+
+/// A failed rebuild: the page shows `error` until the files change again.
+fn record_build_error(
+    state: &mut DevState,
+    snapshot: &mut HashMap<PathBuf, Option<Vec<u8>>>,
+    watched_files: &[PathBuf],
+    error: String,
+) {
+    *snapshot = file_snapshot_for(watched_files);
+    eprintln!("build error: {error}");
+    state.error = Some(error);
 }
 
 fn file_snapshot_for(files: &[PathBuf]) -> HashMap<PathBuf, Option<Vec<u8>>> {
@@ -1535,22 +1540,19 @@ fn file_snapshot_for(files: &[PathBuf]) -> HashMap<PathBuf, Option<Vec<u8>>> {
         .collect()
 }
 
-const BUILD_ERROR_PAGE: &str = r#"<!doctype html>
+const BUILD_ERROR_PAGE: &str = concat!(
+    r#"<!doctype html>
 <meta charset="utf-8">
 <title>Build error</title>
 <pre id="error" role="alert" style="white-space:pre-wrap;font:14px monospace;color:#b00020;padding:16px">Building...</pre>
 <script>
-let version = null;
-setInterval(async () => {
-  try {
-    const status = await (await fetch('/__synthetix/status', { cache: 'no-store' })).json();
-    if (version === null) version = status.version;
-    else if (status.version !== version) location.reload();
-    document.getElementById('error').textContent = status.error ?? 'Building...';
-  } catch (_) {}
-}, 500);
-</script>
-"#;
+function __showBuildError(error) {
+  document.getElementById('error').textContent = error ?? 'Building...';
+}
+"#,
+    include_str!("dev-reload.js"),
+    "</script>\n"
+);
 
 /// Whether a `Host` header value names this machine: `localhost` or `127.0.0.1`,
 /// or `[::1]` (brackets are only for IPv6), each optionally followed by `:port`
@@ -1691,18 +1693,29 @@ fn respond(stream: &mut TcpStream, content_type: &str, contents: &str) {
 }
 
 fn respond_bytes(stream: &mut TcpStream, content_type: &str, contents: &[u8]) {
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        contents.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(contents);
+    write_response(stream, 200, "OK", content_type, contents);
 }
 
 fn respond_status(stream: &mut TcpStream, status: u16, message: &str) {
-    let body = message.as_bytes();
+    write_response(
+        stream,
+        status,
+        message,
+        "text/plain; charset=utf-8",
+        message.as_bytes(),
+    );
+}
+
+/// Every dev server response: never cached, one per connection.
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) {
     let header = format!(
-        "HTTP/1.1 {status} {message}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -1731,31 +1744,9 @@ fn open_url(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+/// A JSON string that is also safe inside HTML and a `<script>` block.
 fn json_string(value: &str) -> String {
-    let mut result = String::with_capacity(value.len() + 2);
-    result.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            // Escaped so the text cannot close a <script> block or a tag when
-            // embedded in HTML; JSON readers decode these the same way.
-            '<' => result.push_str("\\u003c"),
-            '>' => result.push_str("\\u003e"),
-            '&' => result.push_str("\\u0026"),
-            '\u{2028}' => result.push_str("\\u2028"),
-            '\u{2029}' => result.push_str("\\u2029"),
-            character if character.is_control() => {
-                result.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => result.push(character),
-        }
-    }
-    result.push('"');
-    result
+    crate::json_escaped(value, true)
 }
 
 fn escape_html(value: &str) -> String {

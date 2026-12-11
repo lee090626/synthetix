@@ -73,6 +73,9 @@ pub enum Trap {
     GuardFailed,
 }
 
+/// The message of a failed runtime guard, in AMI and in every emitted language.
+pub const GUARD_FAILED: &str = "verified runtime guard failed";
+
 impl Trap {
     /// The message [`Expr::try_eval`] reports for this trap.
     pub fn message(self) -> Cow<'static, str> {
@@ -83,7 +86,29 @@ impl Trap {
             Trap::ArrayIndexOutOfBounds(index) => {
                 Cow::Owned(format!("fixed array index {index} is out of bounds"))
             }
-            Trap::GuardFailed => Cow::Borrowed("verified runtime guard failed"),
+            Trap::GuardFailed => Cow::Borrowed(GUARD_FAILED),
+        }
+    }
+}
+
+/// 64-bit FNV-1a: a fixed hash, stable across Rust releases and runs (unlike
+/// `DefaultHasher`), for fingerprints written to disk and candidate buckets.
+pub struct Fnv1a(u64);
+
+impl Default for Fnv1a {
+    fn default() -> Self {
+        Fnv1a(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for Fnv1a {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
 }

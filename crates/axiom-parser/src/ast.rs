@@ -326,6 +326,14 @@ impl Contract {
             .collect()
     }
 
+    /// The choice type input `input` takes, if it takes one.
+    pub fn choice_of(&self, input: &str) -> Option<&ChoiceType> {
+        self.choices
+            .iter()
+            .find(|(name, _)| name == input)
+            .map(|(_, choice)| choice)
+    }
+
     /// The answer the first `result == e` (or `e == result`) ensures clause names.
     pub fn result_value(&self) -> Option<&SpecExpr> {
         self.ensures.iter().find_map(SpecExpr::result_equality)
