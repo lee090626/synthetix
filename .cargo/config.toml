@@ -6,3 +6,15 @@ jobs = 6
 [env]
 # Internal tests and legacy fixtures still use the old syntax.
 AXIOM_LEGACY_SYNTAX = "1"
+# The Z3 that crates/axiom-verify/build.rs links on Linux and macOS (it checks
+# that the two agree). Without pkg-config, z3-sys never picks up a system Z3.
+Z3_SYS_Z3_VERSION = "5.1.0"
+Z3_NO_PKG_CONFIG = "1"
+
+# macOS keeps debug info in each build's object files ("unpacked"), and old
+# ones are never removed: target/debug/deps grew past 14 GB. "packed" writes
+# one .dSYM per binary instead, so backtraces keep their line numbers and the
+# folder stops growing. Linux already puts debug info in the binary.
+# An exported RUSTFLAGS replaces this setting; add the flag to it as well.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-Csplit-debuginfo=packed"]

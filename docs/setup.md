@@ -1,9 +1,12 @@
 # Fresh checkout setup
 
 Synthetix needs Rust; no system Z3 installation is required. On Linux and
-macOS the first build downloads Z3's official static release (network needed
-once); on Windows it compiles Z3 from source, which takes a while the first
-time.
+macOS the first build downloads Z3's official static release with `curl` and
+`unzip` (both must be installed), checks its SHA-256, and keeps only `libz3.a` in `~/.cache/synthetix` (or
+`$XDG_CACHE_HOME/synthetix`, or the folder in `AXIOM_Z3_CACHE`). Every
+checkout and build folder on the machine shares that one copy, so network is
+needed once. On Windows it compiles Z3 from source, which takes a while the
+first time.
 
 ```bash
 git clone <repository-url> synthetix

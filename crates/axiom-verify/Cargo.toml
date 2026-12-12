@@ -9,13 +9,17 @@ axiom-ami = { path = "../axiom-ami" }
 axiom-parser = { path = "../axiom-parser" }
 
 # Linux and macOS link Z3's official static release instead of compiling it
-# (minutes instead of ~20). Its Windows archive has no static library, so
-# Windows still builds Z3 from source to keep axiom.exe self-contained.
+# (minutes instead of ~20). build.rs fetches it once, pinned by SHA-256, into
+# a per-user cache. Its Windows archive has no static library, so Windows
+# still builds Z3 from source to keep axiom.exe self-contained.
 [target.'cfg(not(windows))'.dependencies]
-z3 = { version = "0.21", features = ["gh-release"] }
+z3 = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 z3 = { version = "0.21", features = ["vendored"] }
+
+[build-dependencies]
+sha2 = "0.11"
 
 [dev-dependencies]
 axiom-wasm = { path = "../axiom-wasm" }

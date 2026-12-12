@@ -20,10 +20,6 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-env:
-  # z3-sys downloads Z3's release through the GitHub API (Linux and macOS).
-  READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
-
 jobs:
   # Tags only: a push to main was already tested by CI. Sharded like CI so a
   # release stays under five minutes.
