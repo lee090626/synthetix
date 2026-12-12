@@ -15,9 +15,6 @@ concurrency:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
-  # z3-sys downloads Z3's release through the GitHub API; a token avoids the
-  # shared runner IP's anonymous rate limit.
-  READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
 
 jobs:
   fmt:
